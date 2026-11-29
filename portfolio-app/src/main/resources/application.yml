@@ -71,7 +71,7 @@ spring:
         key-prefix: "portfolio:holdings:"
       portfolio-intel:
         ttl: 90 # seconds — Overview intelligence warm cache (fail-open)
-        key-prefix: "portfolio:intel:v1:"
+        key-prefix: "portfolio:intel:v3:"
       portfolio-intel-hist:
         ttl: 300 # seconds — regression β / history for stress (longer than Overview)
         key-prefix: "portfolio:intel-hist:v1:"

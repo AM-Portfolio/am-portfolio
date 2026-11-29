@@ -25,7 +25,7 @@ public class PortfolioIntelligenceRedisService {
     private boolean isRedisEnabled;
 
     /** v2 busts Equity-only Class L2 after MF/NPS assetClass merge fix. */
-    @Value("${spring.data.redis.portfolio-intel.key-prefix:portfolio:intel:v2:}")
+    @Value("${spring.data.redis.portfolio-intel.key-prefix:portfolio:intel:v3:}")
     private String keyPrefix;
 
     @Value("${spring.data.redis.portfolio-intel.ttl:90}")

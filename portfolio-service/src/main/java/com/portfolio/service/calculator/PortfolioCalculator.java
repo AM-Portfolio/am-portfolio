@@ -466,9 +466,14 @@ public class PortfolioCalculator {
 
         holding.setPriceSource(priceSource);
         String isin = holding.getIsin();
-        holding.setSector(HoldingInstrumentClassifier.resolveSector(holding.getSector(), symbol, isin, priceSource));
-        holding.setIndustry(HoldingInstrumentClassifier.resolveIndustry(holding.getIndustry(), symbol, isin, priceSource));
-        holding.setProductClass(HoldingInstrumentClassifier.productClass(symbol, isin, priceSource));
+        String assetClass = holding.getAssetClass();
+        String name = holding.getName();
+        holding.setSector(HoldingInstrumentClassifier.resolveSector(
+                holding.getSector(), symbol, isin, priceSource, assetClass, name));
+        holding.setIndustry(HoldingInstrumentClassifier.resolveIndustry(
+                holding.getIndustry(), symbol, isin, priceSource, assetClass, name));
+        holding.setProductClass(HoldingInstrumentClassifier.productClass(
+                assetClass, symbol, isin, priceSource, name));
 
         if (currentPrice != null) {
             holding.setCurrentPrice(round(currentPrice));

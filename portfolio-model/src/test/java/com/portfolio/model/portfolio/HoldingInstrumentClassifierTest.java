@@ -124,6 +124,35 @@ class HoldingInstrumentClassifierTest {
     }
 
     @Test
+    void equityTickerDropsPoisonedStickyEtfSector() {
+        assertNull(HoldingInstrumentClassifier.resolveSector(
+                HoldingInstrumentClassifier.SECTOR_ETF,
+                "TCS",
+                "INE467B01029",
+                "LIVE",
+                "equity",
+                "Tata Consultancy Services Limited"));
+        assertEquals(
+                "Information Technology",
+                HoldingInstrumentClassifier.resolveSector(
+                        "Information Technology",
+                        "TCS",
+                        "INE467B01029",
+                        "LIVE",
+                        "equity",
+                        "Tata Consultancy Services Limited"));
+        assertEquals(
+                HoldingInstrumentClassifier.SECTOR_ETF,
+                HoldingInstrumentClassifier.resolveSector(
+                        HoldingInstrumentClassifier.SECTOR_ETF,
+                        "NIFTYBEES",
+                        "INF204KB14I2",
+                        "LIVE",
+                        "mutual_fund_demat",
+                        "NIPPON INDIA ETF NIFTY 50 BEES"));
+    }
+
+    @Test
     void suggestDisplayTickerFromBrokerEtfName() {
         assertEquals(
                 "TATAGOLD",
