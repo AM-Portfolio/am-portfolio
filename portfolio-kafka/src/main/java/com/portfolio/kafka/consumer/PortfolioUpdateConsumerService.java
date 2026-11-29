@@ -80,6 +80,7 @@ public class PortfolioUpdateConsumerService {
     private final PortfolioEventPublisher       portfolioEventPublisher;
     private final PortfolioHoldingsRedisService portfolioHoldingsRedisService;
     private final com.portfolio.redis.service.PortfolioSummaryRedisService portfolioSummaryRedisService;
+    private final com.portfolio.redis.service.PortfolioHeatmapRedisService portfolioHeatmapRedisService;
     private final com.portfolio.redis.service.ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
     private final com.portfolio.redis.service.PortfolioIntelligenceRedisService portfolioIntelligenceRedisService;
     private final PortfolioEquitySymbolNormalizer portfolioEquitySymbolNormalizer;
@@ -287,6 +288,7 @@ public class PortfolioUpdateConsumerService {
             }
             portfolioHoldingsService.evictPaintCacheForUser(saved.getOwner());
             portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
+            portfolioHeatmapRedisService.evictForUser(saved.getOwner());
             if (portfolioId != null) {
                 portfolioIntelligenceRedisService.evict(portfolioId);
             }
@@ -417,6 +419,7 @@ public class PortfolioUpdateConsumerService {
             if (portfolioUuid != null) {
                 portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioUuid);
                 portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioUuid);
+                portfolioHeatmapRedisService.evictForUser(owner);
                 portfolioIntelligenceRedisService.evict(portfolioUuid);
                 portfolioIntelligenceRedisService.evictAggregateForUser(owner);
             }
@@ -455,6 +458,7 @@ public class PortfolioUpdateConsumerService {
                         saved.getOwner(), "all:" + saved.getFamilyMemberId());
             }
             portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
+            portfolioHeatmapRedisService.evictForUser(saved.getOwner());
             if (portfolioId != null) {
                 portfolioIntelligenceRedisService.evict(portfolioId);
             }

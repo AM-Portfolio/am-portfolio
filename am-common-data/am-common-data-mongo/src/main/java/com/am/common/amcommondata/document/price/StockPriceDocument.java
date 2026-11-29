@@ -24,6 +24,10 @@ public class StockPriceDocument {
     private Double openPrice;
     private Double highPrice;
     private Double lowPrice;
+    /** Kafka day move when present (same basis as previousClose). */
+    private Double change;
+    private Double changePercent;
+    private String exchange;
     private Long timestamp;
     private LocalDateTime updatedAt;
 }

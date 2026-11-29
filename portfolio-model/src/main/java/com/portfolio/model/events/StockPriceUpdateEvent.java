@@ -43,6 +43,13 @@ public class StockPriceUpdateEvent {
         @JsonAlias({"dayLow", "low", "lowPrice"})
         private Double dayLow;
 
+        private Double change;
+
+        @JsonAlias({"changePercent", "change_percent"})
+        private Double changePercent;
+
+        private String exchange;
+
         @com.fasterxml.jackson.annotation.JsonProperty("ohlcv")
         private void unpackNested(java.util.Map<String, Object> ohlcv) {
             if (ohlcv != null) {

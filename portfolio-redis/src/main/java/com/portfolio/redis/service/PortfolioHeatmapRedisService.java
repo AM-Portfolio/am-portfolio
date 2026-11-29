@@ -39,6 +39,12 @@ public class PortfolioHeatmapRedisService {
 
     @Async("taskExecutor")
     public CompletableFuture<Void> cacheHeatmap(Heatmap heatmap, String portfolioId, TimeFrameRequest interval) {
+        return cacheHeatmap(heatmap, portfolioId, interval, null, null);
+    }
+
+    @Async("taskExecutor")
+    public CompletableFuture<Void> cacheHeatmap(
+            Heatmap heatmap, String portfolioId, TimeFrameRequest interval, String userId, String persona) {
         if (!isRedisEnabled) return java.util.concurrent.CompletableFuture.completedFuture(null);
         if (heatmap == null || heatmap.getSectors() == null || heatmap.getSectors().isEmpty()) {
             log.debug("Skipping cache of empty heatmap for portfolio: {}", portfolioId);
@@ -47,7 +53,7 @@ public class PortfolioHeatmapRedisService {
         log.info("Starting async caching of portfolio heatmap - Portfolio: {}, Interval: {}", 
             portfolioId, interval != null ? interval.getTimeFrame() : "null");
         
-        String key = buildKey(portfolioId, interval);
+        String key = buildKey(portfolioId, interval, userId, persona);
         log.debug("Generated cache key: {} for portfolio: {}", key, portfolioId);
         
         try {
@@ -84,11 +90,16 @@ public class PortfolioHeatmapRedisService {
     }
 
     public Optional<Heatmap> getCachedHeatmap(String portfolioId, TimeFrameRequest interval) {
+        return getCachedHeatmap(portfolioId, interval, null, null);
+    }
+
+    public Optional<Heatmap> getCachedHeatmap(
+            String portfolioId, TimeFrameRequest interval, String userId, String persona) {
         if (!isRedisEnabled) return java.util.Optional.empty();
         log.info("Retrieving latest portfolio heatmap - Portfolio: {}, Interval: {}", 
             portfolioId, interval != null ? interval.getTimeFrame() : "null");
             
-        String key = buildKey(portfolioId, interval);
+        String key = buildKey(portfolioId, interval, userId, persona);
         log.debug("Generated cache key: {} for portfolio: {}", key, portfolioId);
         
         try {
@@ -109,22 +120,52 @@ public class PortfolioHeatmapRedisService {
     }
 
     private String buildKey(String portfolioId, TimeFrameRequest interval) {
+        return buildKey(portfolioId, interval, null, null);
+    }
+
+    private String buildKey(String portfolioId, TimeFrameRequest interval, String userId, String persona) {
         String intervalCode = interval != null && interval.getTimeFrame() != null ? interval.getTimeFrame().getValue() : "all";
         String fromDate = interval != null && interval.getFromDate() != null ? interval.getFromDate().toString() : "null";
         String toDate = interval != null && interval.getToDate() != null ? interval.getToDate().toString() : "null";
         String scope = "ALL";
+        String owner = userId;
+        String personaPart = persona;
         if (interval instanceof com.portfolio.model.analytics.request.AdvancedAnalyticsRequest advanced) {
             String raw = advanced.getAssetScope();
             if (raw != null && !raw.isBlank()) {
                 scope = raw.trim().toUpperCase(java.util.Locale.ROOT);
             }
+            if (owner == null || owner.isBlank()) {
+                owner = advanced.getCacheOwnerUserId();
+            }
+            if (personaPart == null || personaPart.isBlank()) {
+                personaPart = advanced.getCachePersona();
+            }
         }
-        // sec3: invalidate pre-cash-hours-ttl mosaics (sec2 used 900s hard TTL).
-        String key = portfolioHeatmapKeyPrefix + "sec3:" + portfolioId + ":" + intervalCode + ":" + fromDate + ":" + toDate
-                + ":scope:" + scope;
+        String ownerPart = (owner != null && !owner.isBlank()) ? owner : "anon";
+        String personaKey = (personaPart != null && !personaPart.isBlank()) ? personaPart.trim() : "household";
+        // sec4: user+persona scoped so All-portfolios ALL id cannot leak across users.
+        String key = portfolioHeatmapKeyPrefix + "sec4:" + ownerPart + ":" + personaKey + ":" + portfolioId
+                + ":" + intervalCode + ":" + fromDate + ":" + toDate + ":scope:" + scope;
         log.trace("Built cache key: {} for portfolio: {}, interval: {}, from: {}, to: {}, scope: {}",
                 key, portfolioId, intervalCode, fromDate, toDate, scope);
         return key;
+    }
+
+    public void evictForUser(String userId) {
+        if (!isRedisEnabled || userId == null || userId.isBlank()) {
+            return;
+        }
+        try {
+            String pattern = portfolioHeatmapKeyPrefix + "sec4:" + userId + ":*";
+            var keys = portfolioHeatmapRedisTemplate.keys(pattern);
+            if (keys != null && !keys.isEmpty()) {
+                portfolioHeatmapRedisTemplate.delete(keys);
+                log.info("Evicted {} heatmap cache keys for user {}", keys.size(), userId);
+            }
+        } catch (Exception e) {
+            log.warn("Heatmap evict failed for user {}: {}", userId, e.getMessage());
+        }
     }
 }
 

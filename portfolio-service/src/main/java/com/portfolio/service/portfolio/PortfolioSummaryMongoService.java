@@ -1,13 +1,10 @@
 package com.portfolio.service.portfolio;
 
-import java.time.LocalDateTime;
 import java.util.Optional;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
-import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
@@ -24,43 +21,13 @@ public class PortfolioSummaryMongoService {
 
     private final MongoTemplate mongoTemplate;
 
-    @Value("${portfolio.snapshot.freshness-minutes:15}")
-    private int freshnessMinutes;
-
     @Async("taskExecutor")
     public void cachePortfolioSummary(PortfolioSummaryV1 summary, String userId, TimeInterval interval, String portfolioId) {
-        String key = buildKey(userId, interval, portfolioId);
-        try {
-            Query query = new Query(Criteria.where("_id").is(key));
-            Update update = new Update()
-                .set("summary", summary)
-                .set("updatedAt", LocalDateTime.now());
-            
-            mongoTemplate.upsert(query, update, "portfolio_summary_cache");
-            log.debug("Cached calculated portfolio summary in MongoDB for key: {}", key);
-        } catch (Exception e) {
-            log.error("Error caching portfolio summary to Mongo for key {}: {}", key, e.getMessage());
-        }
+        // Redis is the calc cache; stop writing duplicate portfolio_summary_cache docs.
+        log.trace("Skipping Mongo portfolio_summary_cache write for user={}", userId);
     }
 
     public Optional<PortfolioSummaryV1> getLatestFreshSummary(String userId, TimeInterval interval, String portfolioId) {
-        String key = buildKey(userId, interval, portfolioId);
-        try {
-            Query query = new Query(Criteria.where("_id").is(key));
-            MongoCacheDoc doc = mongoTemplate.findOne(query, MongoCacheDoc.class, "portfolio_summary_cache");
-            
-            if (doc != null && doc.getSummary() != null) {
-                LocalDateTime cutoff = LocalDateTime.now().minusMinutes(freshnessMinutes);
-                if (doc.getUpdatedAt() != null && doc.getUpdatedAt().isAfter(cutoff)) {
-                    log.debug("Found fresh portfolio summary in Mongo cache for key: {}", key);
-                    return Optional.of(doc.getSummary());
-                } else {
-                    log.debug("Found stale portfolio summary in Mongo cache for key: {}", key);
-                }
-            }
-        } catch (Exception e) {
-            log.error("Error retrieving portfolio summary from Mongo cache for key {}: {}", key, e.getMessage());
-        }
         return Optional.empty();
     }
 
@@ -79,12 +46,5 @@ public class PortfolioSummaryMongoService {
         String intervalCode = interval != null ? interval.getCode() : "default";
         String portPart = (portfolioId != null && !portfolioId.trim().isEmpty()) ? portfolioId : "all";
         return userId + ":" + portPart + ":" + intervalCode;
-    }
-
-    @lombok.Data
-    private static class MongoCacheDoc {
-        private String id;
-        private PortfolioSummaryV1 summary;
-        private LocalDateTime updatedAt;
     }
 }

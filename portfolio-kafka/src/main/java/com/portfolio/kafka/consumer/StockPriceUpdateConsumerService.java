@@ -98,6 +98,9 @@ public class StockPriceUpdateConsumerService {
                         .openPrice(sd.getOpen())
                         .highPrice(sd.getDayHigh())
                         .lowPrice(sd.getDayLow())
+                        .change(sd.getChange())
+                        .changePercent(sd.getChangePercent())
+                        .exchange(sd.getExchange())
                         .timestamp(System.currentTimeMillis())
                         .updatedAt(LocalDateTime.now())
                         .build();

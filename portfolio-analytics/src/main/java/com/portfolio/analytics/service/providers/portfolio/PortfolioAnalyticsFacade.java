@@ -14,9 +14,10 @@ import com.am.common.amcommondata.model.PortfolioModelV1;
 import com.am.common.amcommondata.model.asset.equity.EquityModel;
 import com.portfolio.analytics.intelligence.AggregatePortfolioKeys;
 import com.portfolio.marketdata.service.MarketDataService;
+import com.portfolio.marketdata.service.SessionQuoteService;
 import com.portfolio.model.market.MarketData;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.util.Collections;
@@ -44,6 +45,7 @@ public class PortfolioAnalyticsFacade {
     private final Executor taskExecutor;
     private final PortfolioService portfolioService;
     private final MarketDataService marketDataService;
+    private final SessionQuoteService sessionQuoteService;
     private final com.portfolio.analytics.service.utils.SecurityDetailsService securityDetailsService;
     private final Map<String, CachedResponse> fastCache = new ConcurrentHashMap<>();
 
@@ -65,11 +67,13 @@ public class PortfolioAnalyticsFacade {
                                     @Qualifier("taskExecutor") Executor taskExecutor,
                                     PortfolioService portfolioService,
                                     MarketDataService marketDataService,
+                                    @Nullable SessionQuoteService sessionQuoteService,
                                     com.portfolio.analytics.service.utils.SecurityDetailsService securityDetailsService) {
         this.analyticsFactory = analyticsFactory;
         this.taskExecutor = taskExecutor;
         this.portfolioService = portfolioService;
         this.marketDataService = marketDataService;
+        this.sessionQuoteService = sessionQuoteService;
         this.securityDetailsService = securityDetailsService;
     }
     
@@ -127,7 +131,11 @@ public class PortfolioAnalyticsFacade {
         String assetScope = request.getAssetScope() == null || request.getAssetScope().isBlank()
                 ? "ALL"
                 : request.getAssetScope().trim().toUpperCase(java.util.Locale.ROOT);
-        String cacheKey = String.format("%s|%s|%s|%s|H:%b|M:%b|S:%b|C:%b|AS:%s",
+        String owner = request.getCacheOwnerUserId() != null ? request.getCacheOwnerUserId() : "";
+        String persona = request.getCachePersona() != null ? request.getCachePersona() : "";
+        String cacheKey = String.format("%s|%s|%s|%s|%s|%s|H:%b|M:%b|S:%b|C:%b|AS:%s",
+                owner,
+                persona,
                 request.getCoreIdentifiers().getPortfolioId(),
                 request.getFromDate(),
                 request.getToDate(),
@@ -215,14 +223,11 @@ public class PortfolioAnalyticsFacade {
                                 && (request.getFeatureToggles().isIncludeHeatmap()
                                     || request.getFeatureToggles().isIncludeSectorAllocation()
                                     || request.getFeatureToggles().isIncludeMarketCapAllocation());
-                        // Live always: movers day%, summary today%, and live/1D primary path.
-                        // Live/1D heatmap needs SESSION_CLOSE so after-close OHLC wins over midday Mongo.
-                        boolean liveOneDayHeatmap = request.getFeatureToggles().isIncludeHeatmap()
-                                && PortfolioHeatmapProvider.shouldApplyTodayChangeOverride(request);
-                        Map<String, MarketData> livePrefetch = liveOneDayHeatmap
-                                ? marketDataService.getMarketData(
-                                        symbols, com.portfolio.marketdata.service.QuoteFreshness.SESSION_CLOSE)
-                                : marketDataService.getMarketData(symbols);
+                        // Shared session quotes for heatmap + movers + summary day% (NORMAL open / SESSION_CLOSE closed).
+                        Map<String, MarketData> livePrefetch = sessionQuoteService != null
+                                ? sessionQuoteService.getQuotes(symbols)
+                                : marketDataService.getMarketData(
+                                        symbols, com.portfolio.marketdata.service.QuoteFreshness.SESSION_CLOSE);
                         Map<String, MarketData> periodPrefetch = null;
 
                         if (needsHist) {

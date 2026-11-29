@@ -68,6 +68,8 @@ public class PortfolioAnalyticsController {
         PortfolioModelV1 merged = aggregatePortfolioLoader.loadMerged(userId, persona);
         request = normalizeAdvancedRequest(request, AggregatePortfolioKeys.RESPONSE_PORTFOLIO_ID);
         request.setPrefetchedPortfolio(merged);
+        request.setCacheOwnerUserId(userId);
+        request.setCachePersona(persona);
         log.info("REST request for advanced analytics on ALL portfolios user={}", userId);
 
         AdvancedAnalyticsResponse response = portfolioAnalyticsFacade.calculateAdvancedAnalytics(request);
@@ -195,6 +197,7 @@ public class PortfolioAnalyticsController {
 
         portfolioOwnerAssert.requireOwner(portfolioId);
         request = normalizeAdvancedRequest(request, portfolioId);
+        request.setCacheOwnerUserId(UserContext.getUserIdOrThrow());
 
         log.info("REST request for advanced analytics on portfolio: {} with timeframe: {} to {}",
                 portfolioId, request.getTimeFrame());

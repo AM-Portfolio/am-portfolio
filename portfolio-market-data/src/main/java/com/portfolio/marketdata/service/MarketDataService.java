@@ -103,6 +103,13 @@ public class MarketDataService {
     private static final ThreadLocal<QuoteFreshness> ACTIVE_QUOTE_FRESHNESS =
             ThreadLocal.withInitial(() -> QuoteFreshness.NORMAL);
 
+    /**
+     * Symbols whose previousClose in this request came from Mongo {@code stock_prices_cache}
+     * and is distinct from last — do not let priorCloseCache overwrite them.
+     */
+    private static final ThreadLocal<java.util.Set<String>> MONGO_PREV_AUTHORITATIVE =
+            ThreadLocal.withInitial(java.util.HashSet::new);
+
     public MarketDataService(
             MarketDataApiClient marketDataApiClient,
             @org.springframework.lang.Nullable com.portfolio.redis.service.PortfolioMarketDataRedisService marketDataRedisService,
@@ -681,10 +688,12 @@ public class MarketDataService {
         }
         QuoteFreshness effective = freshness != null ? freshness : QuoteFreshness.NORMAL;
         ACTIVE_QUOTE_FRESHNESS.set(effective);
+        MONGO_PREV_AUTHORITATIVE.get().clear();
         try {
             return getMarketDataInternal(symbols, skipHistRepair, effective);
         } finally {
             ACTIVE_QUOTE_FRESHNESS.remove();
+            MONGO_PREV_AUTHORITATIVE.remove();
         }
     }
 
@@ -1009,6 +1018,9 @@ public class MarketDataService {
                                 .build())
                         .build();
                 result.put(doc.getSymbol(), md);
+                if (previousClose != null && isDistinctPrior(previousClose, usable)) {
+                    MONGO_PREV_AUTHORITATIVE.get().add(doc.getSymbol());
+                }
                 if (!sessionClose) {
                     localCache.put(doc.getSymbol(), md);
                 }
@@ -1030,6 +1042,7 @@ public class MarketDataService {
         }
         Map<String, MarketData> repairedForRedis = new HashMap<>();
         int fixed = 0;
+        java.util.Set<String> mongoAuthoritative = MONGO_PREV_AUTHORITATIVE.get();
         for (Map.Entry<String, MarketData> e : result.entrySet()) {
             MarketData md = e.getValue();
             if (md == null) {
@@ -1037,6 +1050,11 @@ public class MarketDataService {
             }
             Double prev = md.getPreviousClose();
             if (prev == null || prev <= 0) {
+                continue;
+            }
+            // Mongo-sourced distinct prior wins over poisoned in-pod priorCloseCache.
+            if (mongoAuthoritative != null && mongoAuthoritative.contains(e.getKey())
+                    && isDistinctPrior(prev, md.getLastPrice())) {
                 continue;
             }
             Double cached = priorCloseCache.getIfPresent(e.getKey());
@@ -1083,6 +1101,10 @@ public class MarketDataService {
             }
             if (!isDistinctPrior(prev, last)) {
                 continue; // collapsed path handled elsewhere
+            }
+            java.util.Set<String> mongoAuthoritative = MONGO_PREV_AUTHORITATIVE.get();
+            if (mongoAuthoritative != null && mongoAuthoritative.contains(e.getKey())) {
+                continue;
             }
             Double cached = priorCloseCache.getIfPresent(e.getKey());
             if (cached != null && cached > 0 && Math.abs(cached - prev) / prev >= 0.0015
