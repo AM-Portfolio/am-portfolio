@@ -123,14 +123,30 @@ public class PortfolioCalculator {
         }
 
 
-        // 2. Equity quotes — SESSION_CLOSE after hours so all surfaces share one path
-        Map<String, MarketData> apiData = loadSessionQuotes(symbols);
-
-        // 3. Scheme MF NAV marks (INF*) — not on equity Kafka/Mongo path
-        Map<String, MutualFundNavMark> mfMarks = loadMutualFundMarks(equityHoldings);
+        // 2+3. Equity quotes and MF NAV in parallel (both are independent I/O)
+        java.util.concurrent.CompletableFuture<Map<String, MarketData>> quotesFuture =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                        () -> loadSessionQuotes(symbols), taskExecutor);
+        java.util.concurrent.CompletableFuture<Map<String, MutualFundNavMark>> mfFuture =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                        () -> loadMutualFundMarks(equityHoldings), taskExecutor);
+        Map<String, MarketData> apiData;
+        Map<String, MutualFundNavMark> mfMarks;
+        try {
+            apiData = quotesFuture.get(45, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.error("Session quote fetch failed/timed out: {}", e.getMessage());
+            apiData = Map.of();
+        }
+        try {
+            mfMarks = mfFuture.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.warn("[Holdings] MF NAV fetch failed/timed out: {}", e.getMessage());
+            mfMarks = Map.of();
+        }
 
         final Map<String, MarketData> finalApiDataForEnrich = (apiData == null) ? Map.of() : apiData;
-        final Map<String, MutualFundNavMark> finalMfMarks = mfMarks;
+        final Map<String, MutualFundNavMark> finalMfMarks = mfMarks != null ? mfMarks : Map.of();
 
         // Market Cap: do not block holdings first paint (apply when already done)
         Map<String, com.portfolio.marketdata.model.BatchSearchResponse.SecurityMatch> finalMarketCapMapTemp = Map.of();
@@ -174,8 +190,8 @@ public class PortfolioCalculator {
             if (sessionQuoteService != null) {
                 return sessionQuoteService.getQuotes(symbols);
             }
-            QuoteFreshness freshness = isCashOpen() ? QuoteFreshness.NORMAL : QuoteFreshness.SESSION_CLOSE;
-            return marketDataService.getMarketData(symbols, freshness);
+            boolean cashOpen = isCashOpen();
+            return marketDataService.getMarketData(symbols, !cashOpen, QuoteFreshness.NORMAL);
         } catch (Exception e) {
             log.error("Session quote fetch failed: {}", e.getMessage());
             return Map.of();

@@ -20,6 +20,7 @@ MARKET_INDEX_TOPIC_NAME: ${MARKET_INDEX_TOPIC:nse-stock-indices-update}
 PROJ_REDIS_HOSTNAME: ${REDIS_HOSTNAME:localhost}
 PROJ_REDIS_PORT: ${REDIS_PORT:6379}
 PROJ_REDIS_PASSWORD: ${REDIS_PASSWORD:password123}
+PROJ_REDIS_USERNAME: ${REDIS_USERNAME:}
 
 spring:
   main:
@@ -51,6 +52,7 @@ spring:
       host: ${PROJ_REDIS_HOSTNAME}
       port: ${PROJ_REDIS_PORT}
       password: ${PROJ_REDIS_PASSWORD}
+      username: ${PROJ_REDIS_USERNAME:}
       portfolio-mover:
         ttl: 900 # 15 minutes in seconds
         key-prefix: "portfolio:analysis:"

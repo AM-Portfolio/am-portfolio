@@ -14,8 +14,10 @@ import com.portfolio.redis.session.CashSessionClock;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Single quote entry for summary / holdings / heatmap / movers.
- * Cash open → {@link QuoteFreshness#NORMAL}; cash closed → {@link QuoteFreshness#SESSION_CLOSE}.
+ * Quote entry for summary / holdings / heatmap / movers.
+ * Cash open → Redis/L1 first ({@link QuoteFreshness#NORMAL}).
+ * Cash closed → Mongo first via NORMAL (skipHistRepair) so pages do not block on
+ * bulk SESSION_CLOSE OHLC; day% still uses gated Mongo previousClose.
  */
 @Service
 @Slf4j
@@ -35,13 +37,18 @@ public class SessionQuoteService {
         if (symbols == null || symbols.isEmpty()) {
             return Collections.emptyMap();
         }
-        QuoteFreshness freshness = isCashOpen() ? QuoteFreshness.NORMAL : QuoteFreshness.SESSION_CLOSE;
-        log.debug("[SessionQuote] freshness={} symbols={}", freshness, symbols.size());
-        return marketDataService.getMarketData(symbols, freshness);
+        boolean cashOpen = isCashOpen();
+        // After hours: Mongo-first NORMAL + skip hist-repair (2s) keeps holdings/summary under CF timeout.
+        // SESSION_CLOSE (OHLC-first) stays available via MarketDataService for explicit heatmap callers.
+        QuoteFreshness freshness = QuoteFreshness.NORMAL;
+        boolean skipHistRepair = !cashOpen;
+        log.debug("[SessionQuote] freshness={} skipHistRepair={} cashOpen={} symbols={}",
+                freshness, skipHistRepair, cashOpen, symbols.size());
+        return marketDataService.getMarketData(symbols, skipHistRepair, freshness);
     }
 
     public QuoteFreshness activeFreshness() {
-        return isCashOpen() ? QuoteFreshness.NORMAL : QuoteFreshness.SESSION_CLOSE;
+        return QuoteFreshness.NORMAL;
     }
 
     private boolean isCashOpen() {
