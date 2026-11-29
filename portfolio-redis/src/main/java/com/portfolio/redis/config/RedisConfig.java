@@ -77,8 +77,13 @@ public class RedisConfig {
         redisConfig.setHostName(redisHost);
         redisConfig.setPort(redisPort);
 
-        if (redisUsername != null && !redisUsername.isBlank()) {
+        // Kind in-cluster Redis uses requirepass only. Vault still injects Contabo ACL user
+        // dig_vault_seed, which gets NOPERM on portfolio:* — skip username on *.svc.cluster.local.
+        boolean inClusterRedis = redisHost != null && redisHost.contains(".svc.cluster.local");
+        if (!inClusterRedis && redisUsername != null && !redisUsername.isBlank()) {
             redisConfig.setUsername(redisUsername);
+        } else if (inClusterRedis && redisUsername != null && !redisUsername.isBlank()) {
+            log.info("Skipping Redis ACL username on in-cluster host {}", redisHost);
         }
 
         if (redisPassword != null && !redisPassword.isEmpty()) {
