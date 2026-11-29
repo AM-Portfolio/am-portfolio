@@ -44,6 +44,7 @@ class PortfolioUpdateConsumerDeleteTest {
     @Mock private PortfolioEventPublisher portfolioEventPublisher;
     @Mock private PortfolioHoldingsRedisService holdingsRedisService;
     @Mock private PortfolioSummaryRedisService summaryRedisService;
+    @Mock private com.portfolio.redis.service.PortfolioHeatmapRedisService heatmapRedisService;
     @Mock private ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
     @Mock private PortfolioIntelligenceRedisService intelligenceRedisService;
     @Mock private PortfolioEquitySymbolNormalizer equitySymbolNormalizer;
@@ -75,6 +76,7 @@ class PortfolioUpdateConsumerDeleteTest {
                 portfolioEventPublisher,
                 holdingsRedisService,
                 summaryRedisService,
+                heatmapRedisService,
                 activeMarketSymbolPublisher,
                 intelligenceRedisService,
                 equitySymbolNormalizer,
