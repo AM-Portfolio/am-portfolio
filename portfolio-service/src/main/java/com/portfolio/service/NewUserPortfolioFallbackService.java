@@ -25,7 +25,8 @@ import java.util.stream.Collectors;
  *
  * <p>Eligibility = no real broker book ({@link PortfolioKind#isRealBrokerBook}).
  * Paper and baskets never hide Demo. When a real broker appears, personal DEMO is
- * soft-deleted; when the last real broker is removed, Demo is re-cloned from the template.
+ * soft-deleted (id remembered in Redis); when the last real broker is removed, Demo is
+ * restored to the same id when possible, otherwise re-cloned from the template.
  */
 @Service
 @RequiredArgsConstructor
@@ -33,6 +34,7 @@ import java.util.stream.Collectors;
 public class NewUserPortfolioFallbackService {
 
     private static final String DISMISSED_KEY_PREFIX = "demo:dismissed:";
+    private static final String PERSONAL_DEMO_KEY_PREFIX = "demo:personal:";
     private static final String DEMO_DISPLAY_NAME = "Demo Portfolio";
 
     private final PortfolioService portfolioService;
@@ -259,7 +261,13 @@ public class NewUserPortfolioFallbackService {
             if (existingDemos.size() > 1) {
                 softHideExtraDemos(userId, existingDemos);
             }
+            rememberPersonalDemoId(userId, survivor.getId().toString());
             return decorateDemo(survivor);
+        }
+
+        PortfolioModelV1 restored = tryRestorePersonalDemo(userId);
+        if (restored != null) {
+            return decorateDemo(restored);
         }
 
         return clonePersonalDemo(userId);
@@ -324,6 +332,7 @@ public class NewUserPortfolioFallbackService {
                 continue;
             }
             try {
+                rememberPersonalDemoId(userId, p.getId().toString());
                 portfolioService.softDeletePortfolio(p.getId().toString(), userId);
                 log.info("[DemoPortfolio] Soft-hid DEMO {} for user {} (real broker present)",
                         p.getId(), userId);
@@ -331,6 +340,55 @@ public class NewUserPortfolioFallbackService {
                 log.warn("[DemoPortfolio] Failed to soft-hide DEMO {} for {}: {}",
                         p.getId(), userId, e.getMessage());
             }
+        }
+    }
+
+    private PortfolioModelV1 tryRestorePersonalDemo(String userId) {
+        String remembered = recalledPersonalDemoId(userId);
+        if (remembered == null || remembered.isBlank()) {
+            return null;
+        }
+        try {
+            UUID id = UUID.fromString(remembered.trim());
+            PortfolioModelV1 existing = portfolioService.getPortfolioById(id);
+            if (existing == null || existing.getOwner() == null || !userId.equals(existing.getOwner())) {
+                return null;
+            }
+            if (PortfolioKind.isDemo(existing.getPortfolioKind())) {
+                rememberPersonalDemoId(userId, existing.getId().toString());
+                return existing;
+            }
+            PortfolioModelV1 template = fetchTemplate();
+            PortfolioModelV1 restored =
+                    portfolioService.restoreSoftDeletedAsDemo(remembered.trim(), userId, template);
+            if (restored != null && restored.getId() != null) {
+                rememberPersonalDemoId(userId, restored.getId().toString());
+                log.info("[DemoPortfolio] Restored personal DEMO id={} for user={}", restored.getId(), userId);
+            }
+            return restored;
+        } catch (Exception e) {
+            log.warn("[DemoPortfolio] Failed to restore personal DEMO for {}: {}", userId, e.getMessage());
+            return null;
+        }
+    }
+
+    private void rememberPersonalDemoId(String userId, String portfolioId) {
+        if (userId == null || userId.isBlank() || portfolioId == null || portfolioId.isBlank()) {
+            return;
+        }
+        try {
+            redisTemplate.opsForValue().set(PERSONAL_DEMO_KEY_PREFIX + userId, portfolioId);
+        } catch (Exception e) {
+            log.warn("[DemoPortfolio] Failed to remember personal DEMO id for {}: {}", userId, e.getMessage());
+        }
+    }
+
+    private String recalledPersonalDemoId(String userId) {
+        try {
+            return redisTemplate.opsForValue().get(PERSONAL_DEMO_KEY_PREFIX + userId);
+        } catch (Exception e) {
+            log.warn("[DemoPortfolio] Failed to recall personal DEMO id for {}: {}", userId, e.getMessage());
+            return null;
         }
     }
 
@@ -363,6 +421,9 @@ public class NewUserPortfolioFallbackService {
 
         try {
             PortfolioModelV1 saved = portfolioService.createPortfolio(clone);
+            if (saved != null && saved.getId() != null) {
+                rememberPersonalDemoId(userId, saved.getId().toString());
+            }
             log.info("[DemoPortfolio] Cloned personal DEMO id={} for user={} from template={}",
                     saved != null && saved.getId() != null ? saved.getId() : null,
                     userId,
@@ -372,7 +433,11 @@ public class NewUserPortfolioFallbackService {
             List<PortfolioModelV1> raced =
                     portfolioService.findByOwnerAndPortfolioKind(userId, PortfolioKind.DEMO);
             if (!raced.isEmpty()) {
-                return decorateDemo(raced.get(0));
+                PortfolioModelV1 survivor = raced.get(0);
+                if (survivor.getId() != null) {
+                    rememberPersonalDemoId(userId, survivor.getId().toString());
+                }
+                return decorateDemo(survivor);
             }
             log.warn("[DemoPortfolio] DuplicateKey cloning DEMO for {} but none found on re-read", userId);
             return null;

@@ -12,6 +12,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Collections;
@@ -20,6 +21,9 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -33,11 +37,14 @@ class NewUserPortfolioFallbackServiceTest {
 
     @Mock private PortfolioService portfolioService;
     @Mock private StringRedisTemplate redisTemplate;
+    @Mock private ValueOperations<String, String> valueOperations;
     @InjectMocks private NewUserPortfolioFallbackService service;
 
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(service, "demoPortfolioId", TEMPLATE_ID);
+        lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        lenient().when(valueOperations.get(anyString())).thenReturn(null);
     }
 
     @Test
@@ -127,6 +134,40 @@ class NewUserPortfolioFallbackServiceTest {
         assertThat(demo).isNotNull();
         assertThat(demo.getId()).isEqualTo(personalId);
         verify(portfolioService).createPortfolio(any());
+    }
+
+    @Test
+    void afterBrokerGone_restoresRememberedSoftDeletedDemo() {
+        UUID personalId = UUID.fromString("dddddddd-dddd-dddd-dddd-dddddddddddd");
+        PortfolioModelV1 template = PortfolioModelV1.builder()
+                .id(TEMPLATE_UUID)
+                .owner("seed-owner")
+                .totalValue(50.0)
+                .build();
+        PortfolioModelV1 deleted = PortfolioModelV1.builder()
+                .id(personalId)
+                .owner(USER)
+                .portfolioKind(PortfolioKind.DELETED)
+                .build();
+        PortfolioModelV1 restored = PortfolioModelV1.builder()
+                .id(personalId)
+                .owner(USER)
+                .portfolioKind(PortfolioKind.DEMO)
+                .build();
+
+        when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(Collections.emptyList());
+        when(valueOperations.get("demo:personal:" + USER)).thenReturn(personalId.toString());
+        when(portfolioService.getPortfolioById(personalId)).thenReturn(deleted);
+        when(portfolioService.getPortfolioById(TEMPLATE_UUID)).thenReturn(template);
+        when(portfolioService.restoreSoftDeletedAsDemo(eq(personalId.toString()), eq(USER), any()))
+                .thenReturn(restored);
+
+        PortfolioModelV1 demo = service.ensurePersonalDemoLifecycle(USER);
+
+        assertThat(demo).isNotNull();
+        assertThat(demo.getId()).isEqualTo(personalId);
+        verify(portfolioService).restoreSoftDeletedAsDemo(eq(personalId.toString()), eq(USER), any());
+        verify(portfolioService, never()).createPortfolio(any());
     }
 
     @Test
