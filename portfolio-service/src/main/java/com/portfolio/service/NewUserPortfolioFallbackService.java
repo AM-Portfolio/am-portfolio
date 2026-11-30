@@ -1,19 +1,32 @@
 package com.portfolio.service;
 
 import com.am.common.amcommondata.model.PortfolioModelV1;
+import com.am.common.amcommondata.model.asset.AssetModel;
 import com.am.common.amcommondata.model.enums.BrokerType;
 import com.am.common.amcommondata.model.enums.PortfolioKind;
 import com.am.common.amcommondata.service.PortfolioService;
+import com.portfolio.model.TimeInterval;
+import com.portfolio.model.portfolio.v1.PortfolioSummaryV1;
+import com.portfolio.redis.service.PortfolioSummaryRedisService;
+import com.portfolio.redis.session.CashSessionClock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Stream;
 import java.util.stream.Collectors;
 
 /**
@@ -37,9 +50,14 @@ public class NewUserPortfolioFallbackService {
 
     private final PortfolioService portfolioService;
     private final StringRedisTemplate redisTemplate;
+    private final ObjectProvider<PortfolioSummaryRedisService> portfolioSummaryRedis;
+    private final ObjectProvider<CashSessionClock> cashSessionClock;
 
     @Value("${app.demo.portfolio-id:}")
     private String demoPortfolioId;
+
+    @Value("${spring.data.redis.portfolio-summary.cash-hours-ttl:90}")
+    private int summaryCashHoursTtlSeconds = 90;
 
     /**
      * Resolved owner/portfolio IDs for dashboard reads.
@@ -107,7 +125,14 @@ public class NewUserPortfolioFallbackService {
         if (assets == null) {
             assets = countAssets(portfolio);
         }
-        Double totalValue = portfolio.getTotalValue();
+        double lines = sumCurrent(portfolio);
+        // Avoid ternary unboxing NPE when document totalValue is null.
+        Double totalValue = lines > 0 ? Double.valueOf(lines) : portfolio.getTotalValue();
+        // Prefer sticky summary NAV when warm so list matches Dashboard/Portfolio summary.
+        Double sticky = stickySummaryNav(portfolio);
+        if (sticky != null) {
+            totalValue = sticky;
+        }
         boolean hasHoldings = demo
                 || (assets != null && assets > 0)
                 || (totalValue != null && totalValue > 0);
@@ -126,6 +151,98 @@ public class NewUserPortfolioFallbackService {
                 hasHoldings,
                 portfolio.getFamilyMemberId(),
                 portfolio.getFamilyMemberName());
+    }
+
+    private static double sumCurrent(PortfolioModelV1 p) {
+        return assetStream(p)
+                .map(AssetModel::getCurrentValue)
+                .filter(v -> v != null && v > 0)
+                .mapToDouble(Double::doubleValue)
+                .sum();
+    }
+
+    private Double stickySummaryNav(PortfolioModelV1 portfolio) {
+        if (portfolio == null || portfolio.getId() == null) {
+            return null;
+        }
+        PortfolioSummaryRedisService redis = portfolioSummaryRedis.getIfAvailable();
+        if (redis == null) {
+            return null;
+        }
+        String owner = portfolio.getOwner();
+        if (owner == null || owner.isBlank()) {
+            return null;
+        }
+        String bookId = portfolio.getId().toString();
+        try {
+            // UI default interval is OVERALL ("all"); also try 1D.
+            Optional<PortfolioSummaryV1> cached = redis.getLatestSummary(owner, TimeInterval.OVERALL, bookId);
+            if (cached.isEmpty()) {
+                cached = redis.getLatestSummary(owner, TimeInterval.ONE_DAY, bookId);
+            }
+            if (cached.isEmpty() || cached.get().getCurrentValue() == null) {
+                return null;
+            }
+            PortfolioSummaryV1 summary = cached.get();
+            if (isCashOpen() && !isLiveSummaryFresh(summary)) {
+                // Cash open: never overlay document/AS_OF NAV onto the list.
+                return null;
+            }
+            double nav = summary.getCurrentValue();
+            return nav > 0 ? nav : null;
+        } catch (Exception e) {
+            log.debug("List sticky summary overlay skipped: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private boolean isCashOpen() {
+        CashSessionClock clock = cashSessionClock.getIfAvailable();
+        if (clock == null) {
+            return true;
+        }
+        try {
+            return clock.isCashOpen();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isLiveSummaryFresh(PortfolioSummaryV1 summary) {
+        if (summary == null || summary.getLastUpdated() == null) {
+            return false;
+        }
+        if (summary.getPriceFreshness() == null || !"LIVE".equalsIgnoreCase(summary.getPriceFreshness())) {
+            return false;
+        }
+        int ttl = summaryCashHoursTtlSeconds > 0 ? summaryCashHoursTtlSeconds : 90;
+        long age = ageSeconds(summary.getLastUpdated());
+        return age >= 0 && age <= ttl;
+    }
+
+    private static long ageSeconds(LocalDateTime lastUpdated) {
+        Instant now = Instant.now();
+        long ageIst = Duration.between(lastUpdated.atZone(ZoneId.of("Asia/Kolkata")).toInstant(), now).getSeconds();
+        if (ageIst >= 0 && ageIst < Duration.ofDays(2).getSeconds()) {
+            return ageIst;
+        }
+        return Duration.between(lastUpdated.toInstant(ZoneOffset.UTC), now).getSeconds();
+    }
+
+    private static Stream<AssetModel> assetStream(PortfolioModelV1 p) {
+        if (p == null) {
+            return Stream.empty();
+        }
+        return Stream.of(
+                p.getEquityModels(),
+                p.getMutualFunds(),
+                p.getBonds(),
+                p.getCommodities(),
+                p.getCash(),
+                p.getNpsModels())
+                .filter(list -> list != null)
+                .flatMap(list -> list.stream().map(asset -> (AssetModel) asset))
+                .filter(asset -> asset != null);
     }
 
     private static String cdslDisplayName(PortfolioModelV1 portfolio, String broker) {

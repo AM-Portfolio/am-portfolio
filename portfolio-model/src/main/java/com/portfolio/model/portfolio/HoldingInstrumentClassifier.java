@@ -329,6 +329,10 @@ public final class HoldingInstrumentClassifier {
                 || (isMutualFundDematClass(assetClass) && !nameSuggestsEtf(name))) {
             return PRODUCT_MUTUAL_FUND;
         }
+        // Bare INF* scheme codes are Mutual Funds, not ETF (listed ETF tickers already returned above).
+        if (isSchemeMfIsin(firstNonBlank(isin, symbol)) && !looksLikeListedEtfTicker(symbol)) {
+            return PRODUCT_MUTUAL_FUND;
+        }
         if (looksLikeEtfOrScheme(symbol, isin)) {
             return PRODUCT_ETF;
         }

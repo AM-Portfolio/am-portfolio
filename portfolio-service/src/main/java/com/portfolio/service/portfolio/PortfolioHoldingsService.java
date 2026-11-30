@@ -38,7 +38,8 @@ import lombok.extern.slf4j.Slf4j;
 public class PortfolioHoldingsService {
 
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
-    private static final long LIVE_MAX_AGE_SECONDS = 60;
+    /** Match portfolio-summary cash-hours sticky window so LIVE marks and summary TTL agree. */
+    private static final long LIVE_MAX_AGE_SECONDS = 90;
     private static final long PAINT_TTL_MS = 45_000L;
 
     private final ConcurrentHashMap<String, PaintCache> paintCache = new ConcurrentHashMap<>();

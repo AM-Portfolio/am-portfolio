@@ -73,8 +73,24 @@ public class FamilyMemberDeleteService {
         long npsDeleted = npsImportRepository.deleteByOwnerAndFamilyMemberId(ownerUserId, familyMemberId);
         familyMemberRepository.delete(member);
 
+        // Untag any leftover books still stamped with this id (twin-id / race leftovers).
+        List<PortfolioDocument> leftovers =
+                portfolioDocumentRepository.findByOwnerAndFamilyMemberId(ownerUserId, familyMemberId);
+        int cleared = 0;
+        if (leftovers != null) {
+            for (PortfolioDocument doc : leftovers) {
+                if (doc == null) {
+                    continue;
+                }
+                doc.setFamilyMemberId(null);
+                doc.setFamilyMemberName(null);
+                portfolioDocumentRepository.save(doc);
+                cleared++;
+            }
+        }
+
         log.info(
-                "Deleted family member id={} owner={} books={} casDocs={} npsDocs={}",
-                familyMemberId, ownerUserId, bookIds.size(), casDeleted, npsDeleted);
+                "Deleted family member id={} owner={} books={} casDocs={} npsDocs={} stampsCleared={}",
+                familyMemberId, ownerUserId, bookIds.size(), casDeleted, npsDeleted, cleared);
     }
 }

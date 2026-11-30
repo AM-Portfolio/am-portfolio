@@ -473,12 +473,15 @@ public class PortfolioIntelligenceSnapshotFactory {
                         asset.getName());
                 resolvedClass = HealthScoreEngine.fromProductClass(product);
             }
-            String sector = HealthScoreEngine.ASSET_ETF.equals(resolvedClass)
-                    ? HoldingInstrumentClassifier.SECTOR_ETF
-                    : null;
-            String industry = HealthScoreEngine.ASSET_ETF.equals(resolvedClass)
-                    ? HoldingInstrumentClassifier.INDUSTRY_ETF
-                    : null;
+            String sector = null;
+            String industry = null;
+            if (HealthScoreEngine.ASSET_ETF.equals(resolvedClass)) {
+                sector = HoldingInstrumentClassifier.SECTOR_ETF;
+                industry = HoldingInstrumentClassifier.INDUSTRY_ETF;
+            } else if (HealthScoreEngine.ASSET_MUTUAL_FUND.equals(resolvedClass)) {
+                sector = HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND;
+                industry = HoldingInstrumentClassifier.INDUSTRY_MUTUAL_FUND;
+            }
             holdings.add(PortfolioIntelligenceSnapshot.Holding.builder()
                     .symbol(SymbolResolver.normalize(sym))
                     .value(value)

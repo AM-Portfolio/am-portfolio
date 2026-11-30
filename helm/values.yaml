@@ -49,8 +49,9 @@ env:
   KAFKA_SASL_MECHANISM: "SCRAM-SHA-256"
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces"
   STOCK_TOPIC: "am-stock-price-update"
-  STOCK_CONSUMER_GROUP: "am-portfolio-live-price-group"
-  STOCK_CONSUMER_ID: "am-portfolio-live-price-group"
+  # .v3: prior group left zombie members on partitions 1–2 while dig only held partition 0
+  STOCK_CONSUMER_GROUP: "am-portfolio-live-price-group.v3"
+  STOCK_CONSUMER_ID: "am-portfolio-live-price-group.v3"
   PORTFOLIO_TOPIC: "am-portfolio"
   PORTFOLIO_CONSUMER_ID: "am-portfolio-group-1"
   MARKET_INDEX_TOPIC: "nse-stock-indices-update"

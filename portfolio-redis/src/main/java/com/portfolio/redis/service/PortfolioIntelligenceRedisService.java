@@ -28,10 +28,11 @@ public class PortfolioIntelligenceRedisService {
     @Value("${spring.data.redis.portfolio-intel.key-prefix:portfolio:intel:v3:}")
     private String keyPrefix;
 
-    @Value("${spring.data.redis.portfolio-intel.ttl:90}")
+    @Value("${spring.data.redis.portfolio-intel.ttl:300}")
     private int ttlSeconds;
 
-    private static final long L1_TTL_MS = 45_000L;
+    /** Keep L1 aligned with summary/intel Redis TTL so X-Ray does not rebuild mid-window. */
+    private static final long L1_TTL_MS = 300_000L;
 
     private final RedisTemplate<String, PortfolioIntelligenceResponse> portfolioIntelligenceRedisTemplate;
     private final ConcurrentHashMap<String, L1Entry> l1 = new ConcurrentHashMap<>();

@@ -15,7 +15,7 @@ class HoldingInstrumentClassifierTest {
                 HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND,
                 HoldingInstrumentClassifier.resolveSector(null, "INF277KA1976", "INF277KA1976", "LIVE"));
         assertEquals(
-                HoldingInstrumentClassifier.PRODUCT_ETF,
+                HoldingInstrumentClassifier.PRODUCT_MUTUAL_FUND,
                 HoldingInstrumentClassifier.productClass("INF277KA1976", "INF277KA1976", "LIVE"));
         assertEquals(
                 HoldingInstrumentClassifier.PRODUCT_MUTUAL_FUND,

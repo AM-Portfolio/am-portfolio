@@ -10,15 +10,18 @@ import org.springframework.stereotype.Service;
 import com.portfolio.model.events.StockPriceUpdateEvent;
 import com.am.common.amcommondata.document.price.StockPriceDocument;
 import com.am.common.amcommondata.service.price.StockPriceMongoService;
+import com.portfolio.model.market.MarketData;
 import com.portfolio.model.util.SymbolResolver;
 import com.portfolio.redis.service.PortfolioMarketDataRedisService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
-import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -37,18 +40,21 @@ public class StockPriceUpdateConsumerService {
     private final Executor historyWriterExecutor;
 
     private final org.springframework.beans.factory.ObjectProvider<com.portfolio.redis.session.CashSessionClock> cashSessionClock;
+    private final org.springframework.beans.factory.ObjectProvider<PortfolioMarketDataRedisService> marketDataRedis;
 
     public StockPriceUpdateConsumerService(
             ObjectMapper objectMapper,
             StockPriceMongoService stockPriceMongoService,
             com.am.common.amcommondata.service.price.StockPriceHistoryMongoService stockPriceHistoryMongoService,
             @Qualifier("historyWriterExecutor") Executor historyWriterExecutor,
-            org.springframework.beans.factory.ObjectProvider<com.portfolio.redis.session.CashSessionClock> cashSessionClock) {
+            org.springframework.beans.factory.ObjectProvider<com.portfolio.redis.session.CashSessionClock> cashSessionClock,
+            org.springframework.beans.factory.ObjectProvider<PortfolioMarketDataRedisService> marketDataRedis) {
         this.objectMapper = objectMapper;
         this.stockPriceMongoService = stockPriceMongoService;
         this.stockPriceHistoryMongoService = stockPriceHistoryMongoService;
         this.historyWriterExecutor = historyWriterExecutor;
         this.cashSessionClock = cashSessionClock;
+        this.marketDataRedis = marketDataRedis;
     }
 
     private boolean isMarketHours() {
@@ -109,7 +115,9 @@ public class StockPriceUpdateConsumerService {
             }
             if (!docs.isEmpty()) {
                 stockPriceMongoService.saveAll(docs);
-                
+                // Warm quote L1 so Overview/Heatmap see ticks without waiting for API fetch.
+                cacheTicksInRedis(docs);
+
                 // HISTORY WRITE — fire-and-forget, market hours only, never blocks consumer
                 if (isMarketHours()) {
                     final List<StockPriceDocument> snapshot = List.copyOf(docs);
@@ -121,6 +129,37 @@ public class StockPriceUpdateConsumerService {
                         }
                     }, historyWriterExecutor);
                 }
+            }
+        }
+    }
+
+    private void cacheTicksInRedis(List<StockPriceDocument> docs) {
+        PortfolioMarketDataRedisService redis =
+                marketDataRedis != null ? marketDataRedis.getIfAvailable() : null;
+        if (redis == null || docs == null || docs.isEmpty()) {
+            return;
+        }
+        Instant now = Instant.now();
+        Map<String, MarketData> batch = new HashMap<>();
+        for (StockPriceDocument doc : docs) {
+            if (doc == null || doc.getSymbol() == null || doc.getLastPrice() == null) {
+                continue;
+            }
+            double last = doc.getLastPrice();
+            double open = doc.getOpenPrice() != null ? doc.getOpenPrice() : last;
+            double high = doc.getHighPrice() != null ? doc.getHighPrice() : last;
+            double low = doc.getLowPrice() != null ? doc.getLowPrice() : last;
+            double close = doc.getPreviousClose() != null ? doc.getPreviousClose() : last;
+            MarketData md = MarketData.fromOhlc(doc.getSymbol(), 0L, last, open, high, low, close);
+            md.setPreviousClose(doc.getPreviousClose());
+            md.setTimestamp(now);
+            batch.put(doc.getSymbol(), md);
+        }
+        if (!batch.isEmpty()) {
+            try {
+                redis.cacheMarketData(batch);
+            } catch (Exception e) {
+                log.warn("[LivePrice] Redis quote warm failed: {}", e.getMessage());
             }
         }
     }
