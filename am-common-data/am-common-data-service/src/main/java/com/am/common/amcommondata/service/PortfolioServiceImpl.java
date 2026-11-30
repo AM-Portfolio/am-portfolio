@@ -988,6 +988,12 @@ public class PortfolioServiceImpl implements PortfolioService {
             log.warn("restoreSoftDeletedAsDemo refused: owner mismatch id={} expectedOwner={}", id, owner);
             return null;
         }
+        // Soft-delete-only: never rewrite an active BROKER/BASKET/PAPER/DEMO book.
+        if (doc.getPortfolioKind() != PortfolioKind.DELETED) {
+            log.warn("restoreSoftDeletedAsDemo refused: expected DELETED kind id={} kind={}",
+                    id, doc.getPortfolioKind());
+            return null;
+        }
         if (template != null) {
             PortfolioDocument fromTemplate = portfolioMapper.toDocument(template);
             doc.setEquities(fromTemplate.getEquities());
@@ -1006,9 +1012,20 @@ public class PortfolioServiceImpl implements PortfolioService {
         doc.setName("Demo Portfolio");
         doc.setBrokerType(null);
         doc.setPortfolioKind(PortfolioKind.DEMO);
-        PortfolioDocument saved = portfolioDocumentRepository.save(doc);
-        log.info("Restored personal DEMO id={} owner={}", id, owner);
-        return portfolioMapper.toModel(saved);
+        try {
+            PortfolioDocument saved = portfolioDocumentRepository.save(doc);
+            log.info("Restored personal DEMO id={} owner={}", id, owner);
+            return portfolioMapper.toModel(saved);
+        } catch (DuplicateKeyException dup) {
+            // Unique (owner, DEMO) race: another personal DEMO already won — return that survivor.
+            List<PortfolioModelV1> existing = findByOwnerAndPortfolioKind(owner, PortfolioKind.DEMO);
+            if (!existing.isEmpty()) {
+                log.info("restoreSoftDeletedAsDemo DuplicateKey — using existing DEMO id={} owner={}",
+                        existing.get(0).getId(), owner);
+                return existing.get(0);
+            }
+            throw dup;
+        }
     }
 
     private void refuseDemoTemplateWrite(String portfolioId) {

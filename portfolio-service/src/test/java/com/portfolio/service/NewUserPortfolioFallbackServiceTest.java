@@ -171,6 +171,65 @@ class NewUserPortfolioFallbackServiceTest {
     }
 
     @Test
+    void staleRedisPointsAtPaper_doesNotRestore_clearsKey_andClones() {
+        // Paper keeps the user Demo-eligible; a stale Redis id must not rewrite that PAPER book.
+        UUID paperId = UUID.fromString("dddddddd-dddd-dddd-dddd-dddddddddddd");
+        UUID clonedId = UUID.fromString("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
+        PortfolioModelV1 paper = PortfolioModelV1.builder()
+                .id(paperId)
+                .owner(USER)
+                .name("Paper")
+                .portfolioKind(PortfolioKind.PAPER)
+                .brokerType(BrokerType.ZERODHA)
+                .build();
+        PortfolioModelV1 template = PortfolioModelV1.builder()
+                .id(TEMPLATE_UUID)
+                .owner("seed-owner")
+                .totalValue(50.0)
+                .build();
+        PortfolioModelV1 cloned = PortfolioModelV1.builder()
+                .id(clonedId)
+                .owner(USER)
+                .portfolioKind(PortfolioKind.DEMO)
+                .build();
+
+        when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(List.of(paper));
+        when(valueOperations.get("demo:personal:" + USER)).thenReturn(paperId.toString());
+        when(portfolioService.getPortfolioById(paperId)).thenReturn(paper);
+        when(portfolioService.getPortfolioById(TEMPLATE_UUID)).thenReturn(template);
+        when(portfolioService.createPortfolio(any())).thenReturn(cloned);
+
+        PortfolioModelV1 demo = service.ensurePersonalDemoLifecycle(USER);
+
+        assertThat(demo).isNotNull();
+        assertThat(demo.getId()).isEqualTo(clonedId);
+        verify(portfolioService, never()).restoreSoftDeletedAsDemo(any(), any(), any());
+        verify(redisTemplate).delete("demo:personal:" + USER);
+        verify(portfolioService).createPortfolio(any());
+    }
+
+    @Test
+    void rememberedActiveDemo_returnsWithoutRestore() {
+        UUID personalId = UUID.fromString("ffffffff-0000-0000-0000-000000000001");
+        PortfolioModelV1 activeDemo = PortfolioModelV1.builder()
+                .id(personalId)
+                .owner(USER)
+                .portfolioKind(PortfolioKind.DEMO)
+                .build();
+
+        when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(Collections.emptyList());
+        when(valueOperations.get("demo:personal:" + USER)).thenReturn(personalId.toString());
+        when(portfolioService.getPortfolioById(personalId)).thenReturn(activeDemo);
+
+        PortfolioModelV1 demo = service.ensurePersonalDemoLifecycle(USER);
+
+        assertThat(demo).isNotNull();
+        assertThat(demo.getId()).isEqualTo(personalId);
+        verify(portfolioService, never()).restoreSoftDeletedAsDemo(any(), any(), any());
+        verify(portfolioService, never()).createPortfolio(any());
+    }
+
+    @Test
     void resolveRequest_keepsUserAsOwner_rewritesTemplateIdToPersonal() {
         UUID personalId = UUID.fromString("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
         PortfolioModelV1 existing = PortfolioModelV1.builder()

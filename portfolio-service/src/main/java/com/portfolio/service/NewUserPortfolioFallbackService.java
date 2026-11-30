@@ -352,11 +352,19 @@ public class NewUserPortfolioFallbackService {
             UUID id = UUID.fromString(remembered.trim());
             PortfolioModelV1 existing = portfolioService.getPortfolioById(id);
             if (existing == null || existing.getOwner() == null || !userId.equals(existing.getOwner())) {
+                forgetPersonalDemoId(userId);
                 return null;
             }
             if (PortfolioKind.isDemo(existing.getPortfolioKind())) {
                 rememberPersonalDemoId(userId, existing.getId().toString());
                 return existing;
+            }
+            // Soft-deleted personal DEMO only — never rewrite BROKER/BASKET/PAPER from a stale Redis id.
+            if (!PortfolioKind.isDeleted(existing.getPortfolioKind())) {
+                log.warn("[DemoPortfolio] Ignoring stale personal DEMO key for {} id={} kind={}",
+                        userId, existing.getId(), existing.getPortfolioKind());
+                forgetPersonalDemoId(userId);
+                return null;
             }
             PortfolioModelV1 template = fetchTemplate();
             PortfolioModelV1 restored =
@@ -364,8 +372,14 @@ public class NewUserPortfolioFallbackService {
             if (restored != null && restored.getId() != null) {
                 rememberPersonalDemoId(userId, restored.getId().toString());
                 log.info("[DemoPortfolio] Restored personal DEMO id={} for user={}", restored.getId(), userId);
+                return restored;
             }
-            return restored;
+            forgetPersonalDemoId(userId);
+            return null;
+        } catch (IllegalArgumentException badId) {
+            log.warn("[DemoPortfolio] Invalid remembered DEMO id for {}: {}", userId, remembered);
+            forgetPersonalDemoId(userId);
+            return null;
         } catch (Exception e) {
             log.warn("[DemoPortfolio] Failed to restore personal DEMO for {}: {}", userId, e.getMessage());
             return null;
@@ -380,6 +394,17 @@ public class NewUserPortfolioFallbackService {
             redisTemplate.opsForValue().set(PERSONAL_DEMO_KEY_PREFIX + userId, portfolioId);
         } catch (Exception e) {
             log.warn("[DemoPortfolio] Failed to remember personal DEMO id for {}: {}", userId, e.getMessage());
+        }
+    }
+
+    private void forgetPersonalDemoId(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        try {
+            redisTemplate.delete(PERSONAL_DEMO_KEY_PREFIX + userId);
+        } catch (Exception e) {
+            log.warn("[DemoPortfolio] Failed to clear personal DEMO id for {}: {}", userId, e.getMessage());
         }
     }
 
