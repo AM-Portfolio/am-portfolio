@@ -1777,4 +1777,38 @@ public class MarketDataService {
         }
         return com.portfolio.marketdata.model.HistoricalData.builder().tradingSymbol(symbol).interval("1min").dataPoints(points).dataPointCount(points.size()).build();
     }
+
+    /**
+     * Refresh L1 local cache from live Kafka ticks or Redis.
+     * Called by Kafka consumer to sync L1 across all pods via Redis pub/sub.
+     * Phase 4.1b - Sprint 1
+     */
+    public void refreshLocalCache(Map<String, MarketData> liveQuotes) {
+        if (liveQuotes == null || liveQuotes.isEmpty()) {
+            return;
+        }
+        int refreshed = 0;
+        for (Map.Entry<String, MarketData> entry : liveQuotes.entrySet()) {
+            if (entry.getValue() != null && hasUsablePrice(entry.getValue())) {
+                localCache.put(entry.getKey(), entry.getValue());
+                refreshed++;
+            }
+        }
+        if (refreshed > 0) {
+            log.info("[L1Sync] Refreshed {} symbols from live tick", refreshed);
+        }
+    }
+
+    /**
+     * Evict symbols from L1 local cache.
+     * Called by Redis pub/sub invalidation listener for multi-pod consistency.
+     * Phase 4.1b - Sprint 1
+     */
+    public void evictLocalCache(java.util.Set<String> symbols) {
+        if (symbols == null || symbols.isEmpty()) {
+            return;
+        }
+        symbols.forEach(localCache::invalidate);
+        log.debug("[L1Sync] Evicted {} symbols from L1", symbols.size());
+    }
 }

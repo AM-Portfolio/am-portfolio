@@ -41,6 +41,7 @@ public class StockPriceUpdateConsumerService {
 
     private final org.springframework.beans.factory.ObjectProvider<com.portfolio.redis.session.CashSessionClock> cashSessionClock;
     private final org.springframework.beans.factory.ObjectProvider<PortfolioMarketDataRedisService> marketDataRedis;
+    private final org.springframework.beans.factory.ObjectProvider<com.portfolio.marketdata.service.MarketDataService> marketDataService;
 
     public StockPriceUpdateConsumerService(
             ObjectMapper objectMapper,
@@ -48,13 +49,15 @@ public class StockPriceUpdateConsumerService {
             com.am.common.amcommondata.service.price.StockPriceHistoryMongoService stockPriceHistoryMongoService,
             @Qualifier("historyWriterExecutor") Executor historyWriterExecutor,
             org.springframework.beans.factory.ObjectProvider<com.portfolio.redis.session.CashSessionClock> cashSessionClock,
-            org.springframework.beans.factory.ObjectProvider<PortfolioMarketDataRedisService> marketDataRedis) {
+            org.springframework.beans.factory.ObjectProvider<PortfolioMarketDataRedisService> marketDataRedis,
+            org.springframework.beans.factory.ObjectProvider<com.portfolio.marketdata.service.MarketDataService> marketDataService) {
         this.objectMapper = objectMapper;
         this.stockPriceMongoService = stockPriceMongoService;
         this.stockPriceHistoryMongoService = stockPriceHistoryMongoService;
         this.historyWriterExecutor = historyWriterExecutor;
         this.cashSessionClock = cashSessionClock;
         this.marketDataRedis = marketDataRedis;
+        this.marketDataService = marketDataService;
     }
 
     private boolean isMarketHours() {
@@ -158,6 +161,17 @@ public class StockPriceUpdateConsumerService {
         if (!batch.isEmpty()) {
             try {
                 redis.cacheMarketData(batch);
+                log.info("[LivePrice] Cached {} quotes to Redis", batch.size());
+                
+                // Phase 4.1 Sprint 1: Refresh L1 cache on this pod for immediate holdings freshness
+                if (isMarketHours()) {
+                    com.portfolio.marketdata.service.MarketDataService mdService =
+                            marketDataService != null ? marketDataService.getIfAvailable() : null;
+                    if (mdService != null) {
+                        mdService.refreshLocalCache(batch);
+                        log.info("[L1Sync] Triggered L1 refresh for {} symbols", batch.size());
+                    }
+                }
             } catch (Exception e) {
                 log.warn("[LivePrice] Redis quote warm failed: {}", e.getMessage());
             }
