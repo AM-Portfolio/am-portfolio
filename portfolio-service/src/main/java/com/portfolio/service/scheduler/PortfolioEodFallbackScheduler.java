@@ -89,20 +89,39 @@ public class PortfolioEodFallbackScheduler {
     }
 
     List<String> getActivePortfolioSymbols() {
-        List<String> allUserIds = portfolioService.getAllUserIds();
-        
-        return allUserIds.stream()
-            .flatMap(userId -> portfolioService.getPortfoliosByUserId(userId).stream())
-            .flatMap(portfolio -> {
-                if (portfolio.getEquityModels() == null) {
-                    return java.util.stream.Stream.empty();
-                }
-                return portfolio.getEquityModels().stream()
-                    .map(equity -> equity.getSymbol())
-                    .filter(symbol -> symbol != null && !symbol.isBlank());
-            })
-            .distinct()
-            .collect(Collectors.toList());
+        try {
+            List<String> allUserIds = portfolioService.getAllUserIds();
+            
+            return allUserIds.stream()
+                .flatMap(userId -> {
+                    try {
+                        return portfolioService.getPortfoliosByUserId(userId).stream();
+                    } catch (Exception e) {
+                        log.warn("[EOD-Fallback] Failed to load portfolios for user {}: {}", 
+                            userId, e.getMessage());
+                        return java.util.stream.Stream.empty();
+                    }
+                })
+                .flatMap(portfolio -> {
+                    try {
+                        if (portfolio.getEquityModels() == null) {
+                            return java.util.stream.Stream.empty();
+                        }
+                        return portfolio.getEquityModels().stream()
+                            .map(equity -> equity.getSymbol())
+                            .filter(symbol -> symbol != null && !symbol.isBlank());
+                    } catch (Exception e) {
+                        log.debug("[EOD-Fallback] Failed to process portfolio {}: {}", 
+                            portfolio.getId(), e.getMessage());
+                        return java.util.stream.Stream.empty();
+                    }
+                })
+                .distinct()
+                .collect(Collectors.toList());
+        } catch (Exception e) {
+            log.error("[EOD-Fallback] Failed to get active portfolio symbols", e);
+            return List.of();
+        }
     }
 
     List<String> findStaleSymbols(List<String> symbols) {
