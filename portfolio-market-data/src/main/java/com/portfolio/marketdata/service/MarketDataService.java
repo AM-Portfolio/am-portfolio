@@ -936,9 +936,11 @@ public class MarketDataService {
             // Collapsed last≈prev / missing prev: repair any session (cache-first; hist only on miss).
             repairCollapsedPreviousClose(result);
         }
-        // Vendor previousClose can be wrong-but-distinct (e.g. 2472 vs official 2460).
-        // Prefer authentic priorCloseCache when relative drift exceeds 15 bps — cash or closed.
-        reconcilePreviousCloseFromCache(result);
+        // Phase 4.2 Sprint 1: during cash hours keep Kafka/am-market previousClose.
+        // In-pod priorCloseCache was swapping baselines (TCS holdings % vs heatmap drift).
+        if (!cashOpen) {
+            reconcilePreviousCloseFromCache(result);
+        }
         if (!cashOpen && !skipHistRepair) {
             // After hours: also hist-repair wrong-but-distinct previousClose (not only collapsed).
             repairWrongDistinctPreviousClose(result);
