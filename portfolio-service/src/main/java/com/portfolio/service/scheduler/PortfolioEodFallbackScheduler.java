@@ -11,8 +11,8 @@ import java.util.stream.Collectors;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import com.am.common.amcommondata.document.portfolio.PortfolioModelV1;
-import com.am.common.amcommondata.document.price.StockPrice;
+import com.am.common.amcommondata.model.PortfolioModelV1;
+import com.am.common.amcommondata.document.price.StockPriceDocument;
 import com.am.common.amcommondata.service.PortfolioService;
 import com.am.common.amcommondata.service.price.StockPriceMongoService;
 import com.portfolio.marketdata.client.MarketDataApiClient;
@@ -107,12 +107,14 @@ public class PortfolioEodFallbackScheduler {
         LocalDateTime freshnessThreshold = LocalDate.now(IST)
             .atTime(LocalTime.of(15, 15));
         
+        Map<String, StockPriceDocument> priceMap = stockPriceMongoService.getPrices(symbols);
+        
         return symbols.stream()
             .filter(symbol -> {
-                StockPrice price = stockPriceMongoService.getStockPriceBySymbol(symbol);
+                StockPriceDocument price = priceMap.get(symbol);
                 return price == null || 
-                       price.getLastUpdatedAt() == null ||
-                       price.getLastUpdatedAt().isBefore(freshnessThreshold);
+                       price.getUpdatedAt() == null ||
+                       price.getUpdatedAt().isBefore(freshnessThreshold);
             })
             .collect(Collectors.toList());
     }
@@ -154,6 +156,8 @@ public class PortfolioEodFallbackScheduler {
             
             int updated = 0;
             Map<String, MarketDataResponse> dataMap = wrapper.getData();
+            Map<String, StockPriceDocument> existingPrices = stockPriceMongoService.getPrices(symbols);
+            List<StockPriceDocument> toSave = new java.util.ArrayList<>();
             
             for (String symbol : symbols) {
                 MarketDataResponse response = dataMap.get(symbol);
@@ -170,10 +174,10 @@ public class PortfolioEodFallbackScheduler {
                 }
                 
                 try {
-                    StockPrice stockPrice = stockPriceMongoService.getStockPriceBySymbol(symbol);
+                    StockPriceDocument stockPrice = existingPrices.get(symbol);
                     
                     if (stockPrice == null) {
-                        stockPrice = new StockPrice();
+                        stockPrice = new StockPriceDocument();
                         stockPrice.setSymbol(symbol);
                     }
                     
@@ -186,21 +190,28 @@ public class PortfolioEodFallbackScheduler {
                     }
                     
                     if (response.getOhlc() != null) {
-                        stockPrice.setOpen(response.getOhlc().getOpen());
-                        stockPrice.setHigh(response.getOhlc().getHigh());
-                        stockPrice.setLow(response.getOhlc().getLow());
+                        stockPrice.setOpenPrice(response.getOhlc().getOpen());
+                        stockPrice.setHighPrice(response.getOhlc().getHigh());
+                        stockPrice.setLowPrice(response.getOhlc().getLow());
                     }
                     
-                    stockPrice.setLastUpdatedAt(LocalDateTime.now(IST));
-                    stockPriceMongoService.saveStockPrice(stockPrice);
+                    stockPrice.setUpdatedAt(LocalDateTime.now(IST));
+                    stockPrice.setTimestamp(System.currentTimeMillis());
                     
+                    toSave.add(stockPrice);
                     updated++;
-                    log.debug("[EOD-Fallback] Updated {}: lastPrice={}, previousClose={}", 
+                    
+                    log.debug("[EOD-Fallback] Prepared {}: lastPrice={}, previousClose={}", 
                         symbol, response.getLastPrice(), response.getPreviousClose());
                         
                 } catch (Exception e) {
-                    log.error("[EOD-Fallback] Failed to update {}: {}", symbol, e.getMessage());
+                    log.error("[EOD-Fallback] Failed to prepare {}: {}", symbol, e.getMessage());
                 }
+            }
+            
+            if (!toSave.isEmpty()) {
+                stockPriceMongoService.saveAll(toSave);
+                log.info("[EOD-Fallback] Saved {} prices to MongoDB", toSave.size());
             }
             
             return updated;
