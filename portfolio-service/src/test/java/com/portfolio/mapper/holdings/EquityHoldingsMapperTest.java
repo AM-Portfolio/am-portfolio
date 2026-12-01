@@ -1,6 +1,7 @@
 package com.portfolio.mapper.holdings;
 
 import com.am.common.amcommondata.model.asset.equity.EquityModel;
+import com.am.common.amcommondata.model.enums.BrokerType;
 import com.portfolio.model.portfolio.EquityHoldings;
 import org.junit.jupiter.api.Test;
 
@@ -20,6 +21,22 @@ class EquityHoldingsMapperTest {
                 .build();
 
         EquityHoldings holding = mapper.toEquityHoldings(equity);
+
+        assertNull(holding.getInvestmentCost());
+        assertNull(holding.getAverageBuyingPrice());
+        assertEquals(1400.0, holding.getImportMarkPrice());
+    }
+
+    @Test
+    void cdslInventedAvgEqualsLtp_nullsCost_keepsImportMark() {
+        EquityModel equity = EquityModel.builder()
+                .symbol("RELIANCE")
+                .quantity(10.0)
+                .avgBuyingPrice(1400.0)
+                .currentPrice(1400.0)
+                .build();
+
+        EquityHoldings holding = mapper.toEquityHoldings(equity, BrokerType.CDSL);
 
         assertNull(holding.getInvestmentCost());
         assertNull(holding.getAverageBuyingPrice());
