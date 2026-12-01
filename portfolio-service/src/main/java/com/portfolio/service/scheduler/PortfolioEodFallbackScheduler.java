@@ -89,14 +89,16 @@ public class PortfolioEodFallbackScheduler {
     }
 
     List<String> getActivePortfolioSymbols() {
-        return portfolioService.getAllPortfolios()
-            .stream()
+        List<String> allUserIds = portfolioService.getAllUserIds();
+        
+        return allUserIds.stream()
+            .flatMap(userId -> portfolioService.getPortfoliosByUserId(userId).stream())
             .flatMap(portfolio -> {
-                if (portfolio.getEquityHoldings() == null) {
+                if (portfolio.getEquityModels() == null) {
                     return java.util.stream.Stream.empty();
                 }
-                return portfolio.getEquityHoldings().stream()
-                    .map(PortfolioModelV1.EquityHolding::getSymbol)
+                return portfolio.getEquityModels().stream()
+                    .map(equity -> equity.getSymbol())
                     .filter(symbol -> symbol != null && !symbol.isBlank());
             })
             .distinct()
@@ -145,7 +147,7 @@ public class PortfolioEodFallbackScheduler {
     int updateBatch(List<String> symbols) {
         try {
             Mono<MarketDataResponseWrapper> responseMono = marketDataApiClient
-                .getOhlcData(symbols, TimeFrame.ONE_DAY.getValue(), true);
+                .getOhlcData(symbols, TimeFrame.DAY.getValue(), true);
             
             MarketDataResponseWrapper wrapper = responseMono.block();
             
