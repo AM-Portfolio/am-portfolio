@@ -74,6 +74,35 @@ public class PortfolioCalculator {
     }
 
     /**
+     * Stamp sector / industry / productClass without quote enrich.
+     * Used for MF/ETF demat rows that skip {@link #enrichHoldings} so X-Ray expand
+     * can join product-bucket slices the same way heatmap forces ETF/MF sectors.
+     */
+    public void classifyInstrumentMeta(List<EquityHoldings> holdings) {
+        if (holdings == null || holdings.isEmpty()) {
+            return;
+        }
+        for (EquityHoldings holding : holdings) {
+            if (holding == null) {
+                continue;
+            }
+            String symbol = holding.getSymbol();
+            String isin = holding.getIsin();
+            String assetClass = holding.getAssetClass();
+            String name = holding.getName();
+            String priceSource = holding.getPriceSource() != null
+                    ? holding.getPriceSource()
+                    : HoldingInstrumentClassifier.PRICE_COST;
+            holding.setSector(HoldingInstrumentClassifier.resolveSector(
+                    holding.getSector(), symbol, isin, priceSource, assetClass, name));
+            holding.setIndustry(HoldingInstrumentClassifier.resolveIndustry(
+                    holding.getIndustry(), symbol, isin, priceSource, assetClass, name));
+            holding.setProductClass(HoldingInstrumentClassifier.productClass(
+                    assetClass, symbol, isin, priceSource, name));
+        }
+    }
+
+    /**
      * Enriches equity holdings with real-time market data (price, value, P&L) and
      * market cap info using a 3-Tier Waterfall (Redis -> Mongo -> API).
      */
@@ -131,16 +160,19 @@ public class PortfolioCalculator {
         java.util.concurrent.CompletableFuture<Map<String, MutualFundNavMark>> mfFuture =
                 java.util.concurrent.CompletableFuture.supplyAsync(
                         () -> loadMutualFundMarks(equityHoldings), taskExecutor);
+        // Fail-open for first paint: never hold KPI/holdings behind multi-tens-of-seconds
+        // OHLC/MF waves (Cloudflare ~20–30s). Warm Redis/L1 usually finishes well under this.
         Map<String, MarketData> apiData;
         Map<String, MutualFundNavMark> mfMarks;
         try {
-            apiData = quotesFuture.get(45, java.util.concurrent.TimeUnit.SECONDS);
+            apiData = quotesFuture.get(3, java.util.concurrent.TimeUnit.SECONDS);
         } catch (Exception e) {
             log.error("Session quote fetch failed/timed out: {}", e.getMessage());
             apiData = Map.of();
         }
         try {
-            mfMarks = mfFuture.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            // Scheme books need catalog + sync AMFI previous; 2s left Manjeet MF cold.
+            mfMarks = mfFuture.get(6, java.util.concurrent.TimeUnit.SECONDS);
         } catch (Exception e) {
             log.warn("[Holdings] MF NAV fetch failed/timed out: {}", e.getMessage());
             mfMarks = Map.of();
@@ -176,11 +208,30 @@ public class PortfolioCalculator {
             return equityHoldings;
         }
         List<String> symbols = quoteSymbols(equityHoldings);
-        Map<String, MarketData> apiData = loadSessionQuotes(symbols);
-        Map<String, MutualFundNavMark> mfMarks = loadMutualFundMarks(equityHoldings);
+        java.util.concurrent.CompletableFuture<Map<String, MarketData>> quotesFuture =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                        () -> loadSessionQuotes(symbols), taskExecutor);
+        java.util.concurrent.CompletableFuture<Map<String, MutualFundNavMark>> mfFuture =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                        () -> loadMutualFundMarks(equityHoldings), taskExecutor);
+        Map<String, MarketData> apiData;
+        Map<String, MutualFundNavMark> mfMarks;
+        try {
+            apiData = quotesFuture.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.error("Session quote reprice failed/timed out: {}", e.getMessage());
+            apiData = Map.of();
+        }
+        try {
+            mfMarks = mfFuture.get(6, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.warn("[Holdings] MF NAV reprice failed/timed out: {}", e.getMessage());
+            mfMarks = Map.of();
+        }
         final Map<String, MarketData> finalApiData = (apiData == null) ? Map.of() : apiData;
+        final Map<String, MutualFundNavMark> finalMfMarks = mfMarks != null ? mfMarks : Map.of();
         return equityHoldings.stream()
-                .map(holding -> enrichHolding(holding, finalApiData, Map.of(), Map.of(), mfMarks))
+                .map(holding -> enrichHolding(holding, finalApiData, Map.of(), Map.of(), finalMfMarks))
                 .map(this::applySchemeMfDisplayLabels)
                 .collect(Collectors.toList());
     }

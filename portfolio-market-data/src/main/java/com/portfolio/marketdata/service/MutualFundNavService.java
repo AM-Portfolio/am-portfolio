@@ -160,7 +160,33 @@ public class MutualFundNavService {
         }
 
         if (!stillMissing.isEmpty()) {
-            scheduleAmfiFallback(stillMissing);
+            // Sync fill for this request so holdings 1D % / heatmap color paint on first
+            // call. Async warm alone left previousNav null until a later refresh.
+            try {
+                Map<String, MutualFundNavMark> fallback = fillFromAmfi(stillMissing);
+                for (Map.Entry<String, MutualFundNavMark> e : fallback.entrySet()) {
+                    MutualFundNavMark merged = mergePreferringPrevious(result.get(e.getKey()), e.getValue());
+                    result.put(e.getKey(), merged);
+                    markByIsin.compute(e.getKey(), (k, existing) -> mergePreferringPrevious(existing, merged));
+                }
+                if (!fallback.isEmpty()) {
+                    batchLoadedAt = System.currentTimeMillis();
+                    log.info("MF NAV AMFI sync filled {} / {} missing ISINs",
+                            fallback.size(), stillMissing.size());
+                }
+            } catch (RuntimeException e) {
+                log.warn("MF NAV AMFI sync failed for {} ISINs: {}", stillMissing.size(), e.getMessage());
+            }
+            List<String> stillNeedWarm = new ArrayList<>();
+            for (String key : stillMissing) {
+                MutualFundNavMark mark = result.get(key);
+                if (mark == null || mark.nav() <= 0 || !hasPrevious(mark)) {
+                    stillNeedWarm.add(key);
+                }
+            }
+            if (!stillNeedWarm.isEmpty()) {
+                scheduleAmfiFallback(stillNeedWarm);
+            }
         }
 
         Map<String, MutualFundNavMark> out = new HashMap<>();

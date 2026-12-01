@@ -24,8 +24,8 @@ public class PortfolioIntelligenceRedisService {
     @Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 
-    /** v2 busts Equity-only Class L2 after MF/NPS assetClass merge fix. */
-    @Value("${spring.data.redis.portfolio-intel.key-prefix:portfolio:intel:v3:}")
+    /** v4 busts lean-Unknown X-Ray sector slices after security-details wait parity with heatmap. */
+    @Value("${spring.data.redis.portfolio-intel.key-prefix:portfolio:intel:v4:}")
     private String keyPrefix;
 
     @Value("${spring.data.redis.portfolio-intel.ttl:300}")

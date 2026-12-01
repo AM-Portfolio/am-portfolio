@@ -82,9 +82,13 @@ public class XRaySummaryBuilder {
     }
 
     private String sectorKey(PortfolioIntelligenceSnapshot.Holding h) {
-        if (HealthScoreEngine.ASSET_MUTUAL_FUND.equals(
-                HealthScoreEngine.normalizeAssetClass(h.getAssetClass()))) {
+        String ac = HealthScoreEngine.normalizeAssetClass(h.getAssetClass());
+        // Same product-bucket force as PortfolioHeatmapProvider.forceProductSector.
+        if (HealthScoreEngine.ASSET_MUTUAL_FUND.equals(ac)) {
             return HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND;
+        }
+        if (HealthScoreEngine.ASSET_ETF.equals(ac)) {
+            return HoldingInstrumentClassifier.SECTOR_ETF;
         }
         String key = h.getSector();
         if (key == null || key.isBlank() || HoldingInstrumentClassifier.isMissingSector(key)) {
@@ -96,13 +100,21 @@ public class XRaySummaryBuilder {
                 || "Mutual Fund".equalsIgnoreCase(t)) {
             return HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND;
         }
+        if ("ETF".equalsIgnoreCase(t)
+                || "ETFs".equalsIgnoreCase(t)
+                || HoldingInstrumentClassifier.SECTOR_ETF.equalsIgnoreCase(t)) {
+            return HoldingInstrumentClassifier.SECTOR_ETF;
+        }
         return t;
     }
 
     private String industryKey(PortfolioIntelligenceSnapshot.Holding h) {
-        if (HealthScoreEngine.ASSET_MUTUAL_FUND.equals(
-                HealthScoreEngine.normalizeAssetClass(h.getAssetClass()))) {
+        String ac = HealthScoreEngine.normalizeAssetClass(h.getAssetClass());
+        if (HealthScoreEngine.ASSET_MUTUAL_FUND.equals(ac)) {
             return HoldingInstrumentClassifier.INDUSTRY_MUTUAL_FUND;
+        }
+        if (HealthScoreEngine.ASSET_ETF.equals(ac)) {
+            return HoldingInstrumentClassifier.INDUSTRY_ETF;
         }
         String key = h.getIndustry();
         if (key == null || key.isBlank()) {

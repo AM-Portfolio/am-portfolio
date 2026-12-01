@@ -113,7 +113,8 @@ public class PortfolioAnalyticsController {
     @Operation(summary = "All-portfolios intelligence", operationId = "getAllPortfoliosIntelligence")
     @PostMapping("/all/intelligence")
     public ResponseEntity<PortfolioIntelligenceResponse> getAllIntelligence(
-            @RequestParam(required = false) String persona) {
+            @RequestParam(required = false) String persona,
+            @RequestParam(required = false) Double nav) {
         String userId = UserContext.getUserIdOrThrow();
         String cacheKey = AggregatePortfolioKeys.cacheKey(userId)
                 + (persona == null || persona.isBlank() ? "" : ":" + persona.trim());
@@ -129,8 +130,10 @@ public class PortfolioAnalyticsController {
             intel = portfolioIntelligenceService.withAggregatePortfolioWeights(
                     userId, persona, portfolioIntelligenceService.intelligence(cacheKey, merged));
         }
-        return ResponseEntity.ok(alignXrayNavToSummary(
-                intel, portfolioDashboardService.overviewPortfolio(userId, TimeInterval.ONE_DAY, persona)));
+        return ResponseEntity.ok(alignIntelNav(
+                intel,
+                nav,
+                () -> portfolioDashboardService.overviewPortfolio(userId, TimeInterval.ONE_DAY, persona)));
     }
 
     /** Empty / zero-NAV poison must not stick as a warm hit (confidence alone was keeping 0 NAV). */
@@ -150,13 +153,49 @@ public class PortfolioAnalyticsController {
                 || summary.getCurrentValue() <= 0) {
             return intel;
         }
+        return alignXrayNavToValue(intel, summary.getCurrentValue());
+    }
+
+    private static PortfolioIntelligenceResponse alignXrayNavToValue(
+            PortfolioIntelligenceResponse intel, double nav) {
+        if (intel == null || nav <= 0) {
+            return intel;
+        }
         XRayDto xray = intel.getXray();
         if (xray == null) {
             xray = XRayDto.builder().build();
             intel.setXray(xray);
         }
-        xray.setTotalValue(summary.getCurrentValue());
+        xray.setTotalValue(nav);
         return intel;
+    }
+
+    /**
+     * Prefer client NAV (already painted KPI) over a second live overview call.
+     * Overview fallback is soft-bounded — dig verify showed it can hang for tens of
+     * seconds on some books; never block intelligence behind that.
+     */
+    private PortfolioIntelligenceResponse alignIntelNav(
+            PortfolioIntelligenceResponse intel,
+            Double clientNav,
+            java.util.function.Supplier<PortfolioSummaryV1> overviewSupplier) {
+        if (clientNav != null && clientNav > 0) {
+            return alignXrayNavToValue(intel, clientNav);
+        }
+        try {
+            PortfolioSummaryV1 summary = java.util.concurrent.CompletableFuture
+                    .supplyAsync(overviewSupplier)
+                    .orTimeout(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .exceptionally(ex -> {
+                        log.warn("Intel NAV overview fallback soft-timeout: {}", ex.getMessage());
+                        return null;
+                    })
+                    .join();
+            return alignXrayNavToSummary(intel, summary);
+        } catch (Exception e) {
+            log.warn("Intel NAV align skipped overview fallback: {}", e.getMessage());
+            return intel;
+        }
     }
 
     @Operation(summary = "All-portfolios stress", operationId = "runAllPortfoliosStress")
@@ -267,7 +306,8 @@ public class PortfolioAnalyticsController {
     })
     @PostMapping("/{portfolioId}/intelligence")
     public ResponseEntity<PortfolioIntelligenceResponse> getIntelligence(
-            @PathVariable String portfolioId) {
+            @PathVariable String portfolioId,
+            @RequestParam(required = false) Double nav) {
         if (isReservedAll(portfolioId) || invalidPortfolioId(portfolioId)) {
             return ResponseEntity.badRequest().build();
         }
@@ -277,8 +317,10 @@ public class PortfolioAnalyticsController {
         PortfolioIntelligenceResponse intel =
                 portfolioIntelligenceService.intelligence(portfolioId, portfolio);
         intel = portfolioIntelligenceService.withSingleBookPortfolioWeights(portfolio, portfolioId, intel);
-        return ResponseEntity.ok(alignXrayNavToSummary(
-                intel, portfolioDashboardService.overviewPortfolio(userId, portfolioId, TimeInterval.ONE_DAY)));
+        return ResponseEntity.ok(alignIntelNav(
+                intel,
+                nav,
+                () -> portfolioDashboardService.overviewPortfolio(userId, portfolioId, TimeInterval.ONE_DAY)));
     }
 
     @Operation(

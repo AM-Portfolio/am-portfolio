@@ -199,6 +199,25 @@ class XRaySummaryBuilderTest {
         assertNull(sectors.get("Mutual_fund_demat"));
     }
 
+    @Test
+    void etfAssetClass_forcesEtfSectorEvenWhenMdSaysFinancialServices() {
+        PortfolioIntelligenceSnapshot snapshot = PortfolioIntelligenceSnapshot.builder()
+                .portfolioId("fixture")
+                .holdings(List.of(
+                        holding("NIFTYBEES", 400_000, 40, "Financial Services", "Banks", "LARGE_CAP",
+                                HealthScoreEngine.ASSET_ETF),
+                        holding("TCS", 600_000, 60, "Information Technology", "IT", "LARGE_CAP",
+                                HealthScoreEngine.ASSET_EQUITY)
+                ))
+                .totalValue(1_000_000)
+                .build();
+
+        Map<String, XRayDto.WeightSliceDto> sectors = byName(builder.build(snapshot).getSectorWeights());
+        assertEquals(40.0, sectors.get(HoldingInstrumentClassifier.SECTOR_ETF).getWeightPct());
+        assertEquals(60.0, sectors.get("Information Technology").getWeightPct());
+        assertNull(sectors.get("Financial Services"));
+    }
+
     private static Map<String, XRayDto.WeightSliceDto> byName(List<XRayDto.WeightSliceDto> slices) {
         return slices.stream().collect(Collectors.toMap(XRayDto.WeightSliceDto::getName, s -> s, (a, b) -> a));
     }

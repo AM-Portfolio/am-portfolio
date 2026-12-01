@@ -13,6 +13,7 @@ WORKDIR /build
 COPY settings.xml /root/.m2/settings.xml
 
 # Copy the entire project for unified build
+# CACHE_BUST=2026-12-01-stock-quote-prev-close-fix-v2
 COPY . .
 
 # Build everything in one go.

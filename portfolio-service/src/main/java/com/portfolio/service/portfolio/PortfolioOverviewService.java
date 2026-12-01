@@ -871,18 +871,34 @@ public class PortfolioOverviewService {
         }
 
         LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
-        // EQ + forceRefresh: STOCK enum and cached empty waves return 0/N for many Upstox names.
-        Map<String, MarketData> hist = fetchDailyHistForPriorClose(querySymbols, today);
-        if (hist.isEmpty()) {
-            List<String> isins = new ArrayList<>();
-            for (EquityHoldings h : ph.getEquityHoldings()) {
-                if (h.getIsin() != null && !h.getIsin().isBlank()) {
-                    addQuerySymbol(isins, h.getIsin());
-                }
-            }
-            if (!isins.isEmpty()) {
-                hist = fetchDailyHistForPriorClose(isins, today);
-            }
+        // Soft-bound hist: quote previousClose already covers most books after reprice.
+        // Never stack a multi-tens-of-seconds hist wave on the KPI request path.
+        Map<String, MarketData> hist = Map.of();
+        try {
+            hist = java.util.concurrent.CompletableFuture
+                    .supplyAsync(() -> {
+                        Map<String, MarketData> first = fetchDailyHistForPriorClose(querySymbols, today);
+                        if (first != null && !first.isEmpty()) {
+                            return first;
+                        }
+                        List<String> isins = new ArrayList<>();
+                        for (EquityHoldings h : ph.getEquityHoldings()) {
+                            if (h.getIsin() != null && !h.getIsin().isBlank()) {
+                                addQuerySymbol(isins, h.getIsin());
+                            }
+                        }
+                        return isins.isEmpty() ? Map.<String, MarketData>of()
+                                : fetchDailyHistForPriorClose(isins, today);
+                    })
+                    .orTimeout(800, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .exceptionally(ex -> {
+                        log.info("[Overview] day-P&L hist soft-timeout: {}", ex.getMessage());
+                        return Map.of();
+                    })
+                    .join();
+        } catch (Exception e) {
+            log.debug("[Overview] day-P&L hist skipped: {}", e.getMessage());
+            hist = Map.of();
         }
 
         double daySum = 0.0;

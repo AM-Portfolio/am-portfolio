@@ -150,7 +150,9 @@ public class PortfolioIntelligenceService {
                     inFlight.putIfAbsent(portfolioId, created);
             if (existing == null) {
                 try {
-                    PortfolioIntelligenceSnapshot snapshot = buildSnapshot(portfolioId, ownedPortfolio, true);
+                    // leanSecurity=true: Overview/Health/X-Ray must not wait 12s on sector HTTP.
+                    PortfolioIntelligenceSnapshot snapshot =
+                            buildSnapshot(portfolioId, ownedPortfolio, true, true, 0L, true);
                     PortfolioIntelligenceResponse response = toIntelligenceResponse(snapshot);
                     // Cache the first paint even when beta is still warming. Hist warm evicts it.
                     intelligenceRedisService.put(portfolioId, response);

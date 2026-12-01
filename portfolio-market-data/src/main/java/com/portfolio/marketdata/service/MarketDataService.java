@@ -974,7 +974,9 @@ public class MarketDataService {
                 boolean isStale = false;
                 if (tickTime != null) {
                     if (cashOpen) {
-                        isStale = tickTime.isBefore(LocalDateTime.now(IST).minusHours(6));
+                        // Align with Redis/L1 (~2m): 6h Mongo "fresh" froze TCS LTP/prev
+                        // and blocked am-market OHLC while Google had already moved.
+                        isStale = tickTime.isBefore(LocalDateTime.now(IST).minusMinutes(2));
                     } else {
                         LocalDate todayIst = LocalDate.now(IST);
                         LocalDateTime sessionCloseTime = todayIst.atTime(LocalTime.of(15, 30));

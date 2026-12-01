@@ -86,8 +86,9 @@ public class StockPriceMongoService {
     }
 
     /**
-     * Keep a distinct stored previousClose when Kafka/vendor drifts by ≥15 bps.
+     * Resolve which previousClose to write: incoming from Kafka or stored in Mongo.
      * Always accept first write, missing stored, or collapsed stored prior.
+     * Trust incoming when lastPrice confirms market has moved from stored prev.
      */
     static Double resolvePreviousCloseForWrite(Double storedPrev, Double incomingPrev, Double lastPrice) {
         if (incomingPrev == null || incomingPrev <= 0 || !Double.isFinite(incomingPrev)) {
@@ -96,16 +97,25 @@ public class StockPriceMongoService {
         if (storedPrev == null || storedPrev <= 0 || !Double.isFinite(storedPrev)) {
             return incomingPrev;
         }
-        if (lastPrice != null && lastPrice > 0 && Math.abs(storedPrev - lastPrice) / lastPrice < 0.0005) {
-            return incomingPrev;
+        if (lastPrice != null && lastPrice > 0) {
+            double storedToCurrent = Math.abs(storedPrev - lastPrice) / lastPrice;
+            if (storedToCurrent < 0.0005) {
+                return incomingPrev;
+            }
+            double incomingToCurrent = Math.abs(incomingPrev - lastPrice) / lastPrice;
+            if (incomingToCurrent < storedToCurrent * 0.5) {
+                log.debug("Accepting incoming previousClose {} over stored {} (closer to LTP={})",
+                        incomingPrev, storedPrev, lastPrice);
+                return incomingPrev;
+            }
         }
         double drift = Math.abs(incomingPrev - storedPrev) / storedPrev;
-        if (drift >= PREVIOUS_CLOSE_DRIFT_BPS) {
-            log.debug("Keeping stored previousClose {} over drifting Kafka {} (drift={})",
-                    storedPrev, incomingPrev, drift);
-            return storedPrev;
+        if (drift < 0.05) {
+            return incomingPrev;
         }
-        return incomingPrev;
+        log.debug("Large drift detected: keeping stored previousClose {} over Kafka {} (drift={})",
+                storedPrev, incomingPrev, drift);
+        return storedPrev;
     }
 
     public Map<String, StockPriceDocument> getPrices(List<String> symbols) {
