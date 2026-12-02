@@ -1,6 +1,7 @@
 package com.portfolio.analytics.intelligence;
 
 import com.portfolio.model.analytics.intelligence.XRayDto;
+import com.portfolio.model.portfolio.HoldingInstrumentClassifier;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -11,25 +12,32 @@ import java.util.Map;
 
 /**
  * Builds X-Ray sector / industry / market-cap / asset-class weight slices from snapshot money weights.
+ * Sector/Industry/Cap use full-book {@code weightPct} (same denominator as holdings Weight).
+ * Mutual Funds are included on Sector; cash/NPS/FI/commodity roll into an Other residual so the pie ~100%.
  */
 @Component
 public class XRaySummaryBuilder {
 
-    private static final java.util.Set<String> NON_EQUITY_CLASSES = java.util.Set.of(
+    static final String SECTOR_OTHER = "Other";
+
+    /** Asset classes excluded from Sector / Industry / Cap tabs (not Mutual Fund). */
+    private static final java.util.Set<String> NON_SECTOR_CLASSES = java.util.Set.of(
             HealthScoreEngine.ASSET_FIXED_INCOME,
             HealthScoreEngine.ASSET_COMMODITY,
             HealthScoreEngine.ASSET_CASH,
-            HealthScoreEngine.ASSET_NPS,
-            HealthScoreEngine.ASSET_MUTUAL_FUND
+            HealthScoreEngine.ASSET_NPS
     );
 
     public XRayDto build(PortfolioIntelligenceSnapshot snapshot) {
         return XRayDto.builder()
-                .sectorWeights(groupWeights(snapshot, PortfolioIntelligenceSnapshot.Holding::getSector, h -> !isNonEquity(h)))
-                .industryWeights(groupWeights(snapshot, PortfolioIntelligenceSnapshot.Holding::getIndustry, h -> !isNonEquity(h)))
-                .marketCapWeights(groupWeights(snapshot, PortfolioIntelligenceSnapshot.Holding::getMarketCap, h -> !isNonEquity(h)))
-                // Class tab: all holdings (EQUITY + bonds/commodity/cash). Empty only when book has no holdings.
-                .assetClassWeights(groupWeights(snapshot, h -> HealthScoreEngine.normalizeAssetClass(h.getAssetClass()), h -> true))
+                .sectorWeights(withOtherResidual(snapshot,
+                        groupWeights(snapshot, this::sectorKey, h -> !isNonSectorClass(h))))
+                .industryWeights(withOtherResidual(snapshot,
+                        groupWeights(snapshot, this::industryKey, h -> !isNonSectorClass(h))))
+                .marketCapWeights(withOtherResidual(snapshot,
+                        groupWeights(snapshot, this::marketCapKey, h -> !isNonSectorClass(h))))
+                .assetClassWeights(groupWeights(
+                        snapshot, h -> HealthScoreEngine.normalizeAssetClass(h.getAssetClass()), h -> true))
                 .totalValue(PortfolioIntelligenceSnapshotFactory.round2(snapshot.getTotalValue()))
                 .build();
     }
@@ -68,11 +76,64 @@ public class XRaySummaryBuilder {
         return slices;
     }
 
-    private boolean isNonEquity(PortfolioIntelligenceSnapshot.Holding h) {
+    private boolean isNonSectorClass(PortfolioIntelligenceSnapshot.Holding h) {
         String ac = HealthScoreEngine.normalizeAssetClass(h.getAssetClass());
-        return NON_EQUITY_CLASSES.contains(ac);
+        return NON_SECTOR_CLASSES.contains(ac);
     }
 
+    private String sectorKey(PortfolioIntelligenceSnapshot.Holding h) {
+        String ac = HealthScoreEngine.normalizeAssetClass(h.getAssetClass());
+        // Same product-bucket force as PortfolioHeatmapProvider.forceProductSector.
+        if (HealthScoreEngine.ASSET_MUTUAL_FUND.equals(ac)) {
+            return HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND;
+        }
+        if (HealthScoreEngine.ASSET_ETF.equals(ac)) {
+            return HoldingInstrumentClassifier.SECTOR_ETF;
+        }
+        String key = h.getSector();
+        if (key == null || key.isBlank() || HoldingInstrumentClassifier.isMissingSector(key)) {
+            return "Unknown";
+        }
+        String t = key.trim();
+        if ("Mutual_fund_demat".equalsIgnoreCase(t)
+                || "MUTUAL_FUND".equalsIgnoreCase(t)
+                || "Mutual Fund".equalsIgnoreCase(t)) {
+            return HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND;
+        }
+        if ("ETF".equalsIgnoreCase(t)
+                || "ETFs".equalsIgnoreCase(t)
+                || HoldingInstrumentClassifier.SECTOR_ETF.equalsIgnoreCase(t)) {
+            return HoldingInstrumentClassifier.SECTOR_ETF;
+        }
+        return t;
+    }
+
+    private String industryKey(PortfolioIntelligenceSnapshot.Holding h) {
+        String ac = HealthScoreEngine.normalizeAssetClass(h.getAssetClass());
+        if (HealthScoreEngine.ASSET_MUTUAL_FUND.equals(ac)) {
+            return HoldingInstrumentClassifier.INDUSTRY_MUTUAL_FUND;
+        }
+        if (HealthScoreEngine.ASSET_ETF.equals(ac)) {
+            return HoldingInstrumentClassifier.INDUSTRY_ETF;
+        }
+        String key = h.getIndustry();
+        if (key == null || key.isBlank()) {
+            return "Unknown";
+        }
+        return key.trim();
+    }
+
+    private String marketCapKey(PortfolioIntelligenceSnapshot.Holding h) {
+        String key = h.getMarketCap();
+        if (key == null || key.isBlank()) {
+            return "Unknown";
+        }
+        return key.trim();
+    }
+
+    /**
+     * Full-book weights: sum holding.weightPct as-is (no equity-only renorm).
+     */
     private List<XRayDto.WeightSliceDto> groupWeights(
             PortfolioIntelligenceSnapshot snapshot,
             java.util.function.Function<PortfolioIntelligenceSnapshot.Holding, String> keyFn,
@@ -80,9 +141,7 @@ public class XRaySummaryBuilder {
 
         Map<String, Double> weightSums = new HashMap<>();
         Map<String, Double> valueSums = new HashMap<>();
-        
-        // Sum weights and values for all matching holdings
-        double totalFilteredWeight = 0.0;
+
         if (snapshot.getHoldings() != null) {
             for (PortfolioIntelligenceSnapshot.Holding h : snapshot.getHoldings()) {
                 if (filter != null && !filter.test(h)) {
@@ -94,26 +153,45 @@ public class XRaySummaryBuilder {
                 }
                 weightSums.merge(key, h.getWeightPct(), Double::sum);
                 valueSums.merge(key, h.getValue(), Double::sum);
-                totalFilteredWeight += h.getWeightPct();
             }
         }
-        
-        // Re-normalize weights so they sum to 100% of the visible pie
+
         List<XRayDto.WeightSliceDto> slices = new ArrayList<>();
-        if (totalFilteredWeight > 0) {
-            for (Map.Entry<String, Double> e : weightSums.entrySet()) {
-                double rawWeight = e.getValue();
-                double normalizedWeight = (rawWeight / totalFilteredWeight) * 100.0;
-                
-                slices.add(XRayDto.WeightSliceDto.builder()
-                        .name(e.getKey())
-                        .weightPct(PortfolioIntelligenceSnapshotFactory.round2(normalizedWeight))
-                        .value(PortfolioIntelligenceSnapshotFactory.round2(
-                                valueSums.getOrDefault(e.getKey(), 0.0)))
-                        .build());
-            }
+        for (Map.Entry<String, Double> e : weightSums.entrySet()) {
+            slices.add(XRayDto.WeightSliceDto.builder()
+                    .name(e.getKey())
+                    .weightPct(PortfolioIntelligenceSnapshotFactory.round2(e.getValue()))
+                    .value(PortfolioIntelligenceSnapshotFactory.round2(
+                            valueSums.getOrDefault(e.getKey(), 0.0)))
+                    .build());
         }
         slices.sort(Comparator.comparingDouble(XRayDto.WeightSliceDto::getWeightPct).reversed());
         return slices;
+    }
+
+    private List<XRayDto.WeightSliceDto> withOtherResidual(
+            PortfolioIntelligenceSnapshot snapshot, List<XRayDto.WeightSliceDto> slices) {
+        double sumPct = 0.0;
+        double sumVal = 0.0;
+        for (XRayDto.WeightSliceDto s : slices) {
+            sumPct += s.getWeightPct();
+            if (s.getValue() != null) {
+                sumVal += s.getValue();
+            }
+        }
+        double remPct = PortfolioIntelligenceSnapshotFactory.round2(100.0 - sumPct);
+        if (remPct < 0.5) {
+            return slices;
+        }
+        double total = snapshot.getTotalValue();
+        double remVal = PortfolioIntelligenceSnapshotFactory.round2(Math.max(0.0, total - sumVal));
+        List<XRayDto.WeightSliceDto> out = new ArrayList<>(slices);
+        out.add(XRayDto.WeightSliceDto.builder()
+                .name(SECTOR_OTHER)
+                .weightPct(remPct)
+                .value(remVal)
+                .build());
+        out.sort(Comparator.comparingDouble(XRayDto.WeightSliceDto::getWeightPct).reversed());
+        return out;
     }
 }

@@ -50,8 +50,11 @@ public class RedisConfig {
     @Value("${spring.data.redis.port:6379}")
     private int redisPort;
 
-    @Value("${spring.data.redis.password}")
+    @Value("${spring.data.redis.password:}")
     private String redisPassword;
+
+    @Value("${spring.data.redis.username:}")
+    private String redisUsername;
 
     @Value("${market.data.cache.ttl.seconds:300}")
     private long cacheTimeToLiveSeconds;
@@ -66,14 +69,24 @@ public class RedisConfig {
     public RedisConnectionFactory redisConnectionFactory() {
         RedisStandaloneConfiguration redisConfig = new RedisStandaloneConfiguration();
         
-        log.info("Redis connection details - Host: {}, Port: {}", redisHost, redisPort);
+        log.info("Redis connection details - Host: {}, Port: {}, Username: {}",
+                redisHost, redisPort,
+                redisUsername != null && !redisUsername.isBlank() ? redisUsername : "(default)");
         log.info("Redis password is {}", redisPassword != null && !redisPassword.isEmpty() ? "provided" : "not provided");
-        
+
         redisConfig.setHostName(redisHost);
         redisConfig.setPort(redisPort);
-        
+
+        // Kind in-cluster Redis uses requirepass only. Vault still injects Contabo ACL user
+        // dig_vault_seed, which gets NOPERM on portfolio:* — skip username on *.svc.cluster.local.
+        boolean inClusterRedis = redisHost != null && redisHost.contains(".svc.cluster.local");
+        if (!inClusterRedis && redisUsername != null && !redisUsername.isBlank()) {
+            redisConfig.setUsername(redisUsername);
+        } else if (inClusterRedis && redisUsername != null && !redisUsername.isBlank()) {
+            log.info("Skipping Redis ACL username on in-cluster host {}", redisHost);
+        }
+
         if (redisPassword != null && !redisPassword.isEmpty()) {
-            log.info("Setting Redis password for authentication");
             redisConfig.setPassword(redisPassword);
         } else {
             log.warn("No Redis password provided, connecting without authentication");

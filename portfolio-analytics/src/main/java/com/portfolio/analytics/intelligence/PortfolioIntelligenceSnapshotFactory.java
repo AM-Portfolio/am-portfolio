@@ -277,15 +277,17 @@ public class PortfolioIntelligenceSnapshotFactory {
                 }
             });
             long quoteDeadlineMs = snapshotStartedMs + (leanSecurity ? 1_000L : 500L);
-            // Intelligence Sector/Industry need real MD sectors; 2.5s soft-timeout left equities as Unknown.
-            long sectorDeadlineMs = snapshotStartedMs + (leanSecurity ? 1_000L : 12_000L);
+            // X-Ray Sector must match heatmap SoT (SecurityDetails metadata). Lean quotes stay
+            // tight; lean sector wait is soft-bounded but long enough for the MD batch — 1s
+            // collapsed equities into Unknown while heatmap still painted IT/FS/Energy.
+            long sectorDeadlineMs = snapshotStartedMs + (leanSecurity ? 6_000L : 12_000L);
             securityDetails = awaitMap(sdFut, sectorDeadlineMs, portfolioId, "security");
             marketData = awaitMap(mdFut, quoteDeadlineMs, portfolioId, "market");
-            if (!leanSecurity && securityDetails.isEmpty() && !symbols.isEmpty()) {
+            if (securityDetails.isEmpty() && !symbols.isEmpty()) {
                 try {
                     securityDetails = securityDetailsService.getSecurityDetails(symbols);
-                    log.info("Intel security blocking fallback portfolioId={} size={}",
-                            portfolioId, securityDetails.size());
+                    log.info("Intel security blocking fallback portfolioId={} lean={} size={}",
+                            portfolioId, leanSecurity, securityDetails.size());
                 } catch (Exception e) {
                     log.warn("Intel security blocking fallback failed portfolioId={} detail={}",
                             portfolioId, e.getMessage());
@@ -473,12 +475,15 @@ public class PortfolioIntelligenceSnapshotFactory {
                         asset.getName());
                 resolvedClass = HealthScoreEngine.fromProductClass(product);
             }
-            String sector = HealthScoreEngine.ASSET_ETF.equals(resolvedClass)
-                    ? HoldingInstrumentClassifier.SECTOR_ETF
-                    : null;
-            String industry = HealthScoreEngine.ASSET_ETF.equals(resolvedClass)
-                    ? HoldingInstrumentClassifier.INDUSTRY_ETF
-                    : null;
+            String sector = null;
+            String industry = null;
+            if (HealthScoreEngine.ASSET_ETF.equals(resolvedClass)) {
+                sector = HoldingInstrumentClassifier.SECTOR_ETF;
+                industry = HoldingInstrumentClassifier.INDUSTRY_ETF;
+            } else if (HealthScoreEngine.ASSET_MUTUAL_FUND.equals(resolvedClass)) {
+                sector = HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND;
+                industry = HoldingInstrumentClassifier.INDUSTRY_MUTUAL_FUND;
+            }
             holdings.add(PortfolioIntelligenceSnapshot.Holding.builder()
                     .symbol(SymbolResolver.normalize(sym))
                     .value(value)

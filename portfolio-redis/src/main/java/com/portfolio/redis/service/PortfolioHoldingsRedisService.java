@@ -94,9 +94,9 @@ private final RedisTemplate<String, PortfolioHoldings> portfolioHoldingsRedisTem
             PortfolioHoldings holdings = portfolioHoldingsRedisTemplate.opsForValue().get(key);
             if (holdings != null) {
                 // Check if the holdings are still fresh (within the interval duration)
-                if (interval != null && interval.getDuration() != null) {
+                if (interval != null && interval.getDuration() != null && holdings.getLastUpdated() != null) {
                     Instant cutoff = Instant.now().minus(interval.getDuration());
-                    if (holdings.getLastUpdated().toInstant(ZoneOffset.UTC).isAfter(cutoff)) {
+                    if (holdings.getLastUpdated().atZone(ZoneId.systemDefault()).toInstant().isAfter(cutoff)) {
                         log.debug("Found fresh portfolio holdings in cache for key: {}", key);
                         return Optional.of(holdings);
                     } else {

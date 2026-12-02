@@ -16,10 +16,11 @@ STOCK_TOPIC_NAME: ${STOCK_TOPIC:am-stock-price-update}
 MARKET_INDEX_CONSUMER_GROUP: ${MARKET_INDEX_CONSUMER_ID:am-market-index-group-1}
 MARKET_INDEX_TOPIC_NAME: ${MARKET_INDEX_TOPIC:nse-stock-indices-update}
 
-#Redis
-PROJ_REDIS_HOSTNAME: ${REDIS_HOSTNAME:localhost}
+#Redis — prefer REDIS_HOST (Kind/gitops overlay) over Vault REDIS_HOSTNAME (*.asrax.in).
+PROJ_REDIS_HOSTNAME: ${REDIS_HOST:${REDIS_HOSTNAME:localhost}}
 PROJ_REDIS_PORT: ${REDIS_PORT:6379}
 PROJ_REDIS_PASSWORD: ${REDIS_PASSWORD:password123}
+PROJ_REDIS_USERNAME: ${REDIS_USERNAME:}
 
 spring:
   main:
@@ -51,11 +52,13 @@ spring:
       host: ${PROJ_REDIS_HOSTNAME}
       port: ${PROJ_REDIS_PORT}
       password: ${PROJ_REDIS_PASSWORD}
+      username: ${PROJ_REDIS_USERNAME:}
       portfolio-mover:
         ttl: 900 # 15 minutes in seconds
         key-prefix: "portfolio:analysis:"
       portfolio-summary:
-        ttl: 900 # 15 minutes in seconds
+        ttl: 300 # 5 minutes off-hours sticky AS_OF / document NAV
+        cash-hours-ttl: 90 # live reprice window while cash session is open
         key-prefix: "portfolio:summary:"
       portfolio-heatmap:
         ttl: 900 # off-hours; cash hours use cash-hours-ttl
@@ -65,11 +68,11 @@ spring:
         key-prefix: "portfolio:mktdata:"
         # Note: TTL is computed dynamically by PortfolioMarketDataRedisService.computeSmartTtl()
       portfolio-holdings:
-        ttl: 900 # off-hours max; cash hours use smart 90s TTL in PortfolioHoldingsRedisService
+        ttl: 300 # 5 minutes off-hours; cash hours use smart 90s TTL in PortfolioHoldingsRedisService
         key-prefix: "portfolio:holdings:"
       portfolio-intel:
-        ttl: 90 # seconds — Overview intelligence warm cache (fail-open)
-        key-prefix: "portfolio:intel:v1:"
+        ttl: 300 # 5 minutes — keep Summary/X-Ray on one calc window outside live session
+        key-prefix: "portfolio:intel:v3:"
       portfolio-intel-hist:
         ttl: 300 # seconds — regression β / history for stress (longer than Overview)
         key-prefix: "portfolio:intel-hist:v1:"
@@ -392,7 +395,11 @@ cache:
 portfolio:
   redis:
     enabled: ${PORTFOLIO_REDIS_ENABLED:false}
+  summary:
+    warm-enabled: ${PORTFOLIO_SUMMARY_WARM_ENABLED:true}
+    warm-interval-ms: ${PORTFOLIO_SUMMARY_WARM_INTERVAL_MS:50000}
   snapshot:
+    freshness-minutes: ${PORTFOLIO_SNAPSHOT_FRESHNESS_MINUTES:5}
     # 1D lookback must span weekends/holidays; callers still pick latest prior-session snap.
     one-day-lookback-days: ${PORTFOLIO_SNAPSHOT_ONE_DAY_LOOKBACK_DAYS:10}
   intelligence:

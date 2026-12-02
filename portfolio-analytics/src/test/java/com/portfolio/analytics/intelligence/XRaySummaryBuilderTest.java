@@ -1,6 +1,7 @@
 package com.portfolio.analytics.intelligence;
 
 import com.portfolio.model.analytics.intelligence.XRayDto;
+import com.portfolio.model.portfolio.HoldingInstrumentClassifier;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -9,6 +10,8 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class XRaySummaryBuilderTest {
 
@@ -64,7 +67,7 @@ class XRaySummaryBuilderTest {
     }
 
     @Test
-    void assetClassWeights_splitAcrossClasses() {
+    void sectorWeights_useFullBookPct_notEquityRenorm() {
         PortfolioIntelligenceSnapshot snapshot = PortfolioIntelligenceSnapshot.builder()
                 .portfolioId("fixture")
                 .holdings(List.of(
@@ -82,14 +85,15 @@ class XRaySummaryBuilderTest {
         assertEquals(20.0, classes.get(HealthScoreEngine.ASSET_FIXED_INCOME).getWeightPct());
         assertEquals(5.0, classes.get(HealthScoreEngine.ASSET_COMMODITY).getWeightPct());
 
-        // Sector weights only includes equity (75 total -> normalized to 100%)
         Map<String, XRayDto.WeightSliceDto> sectors = byName(xray.getSectorWeights());
-        assertEquals(1, sectors.size());
-        assertEquals(100.0, sectors.get("IT").getWeightPct());
+        assertEquals(75.0, sectors.get("IT").getWeightPct());
+        assertNotNull(sectors.get(XRaySummaryBuilder.SECTOR_OTHER));
+        assertEquals(25.0, sectors.get(XRaySummaryBuilder.SECTOR_OTHER).getWeightPct());
+        assertEquals(250_000.0, sectors.get(XRaySummaryBuilder.SECTOR_OTHER).getValue());
     }
 
     @Test
-    void assetClassWeights_includeMutualFundAndNps() {
+    void sectorWeights_includeMutualFunds_andExcludeNpsIntoOther() {
         PortfolioIntelligenceSnapshot snapshot = PortfolioIntelligenceSnapshot.builder()
                 .portfolioId("fixture")
                 .holdings(List.of(
@@ -107,10 +111,11 @@ class XRaySummaryBuilderTest {
         assertEquals(30.0, classes.get(HealthScoreEngine.ASSET_MUTUAL_FUND).getWeightPct());
         assertEquals(20.0, classes.get(HealthScoreEngine.ASSET_NPS).getWeightPct());
 
-        // NPS excluded from sector; equity IT remains. MF with null sector may appear as Unknown.
         Map<String, XRayDto.WeightSliceDto> sectors = byName(xray.getSectorWeights());
-        assertNotNull(sectors.get("IT"));
-        assertEquals(null, sectors.get(HealthScoreEngine.ASSET_NPS));
+        assertEquals(50.0, sectors.get("IT").getWeightPct());
+        assertEquals(30.0, sectors.get(HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND).getWeightPct());
+        assertNull(sectors.get(HealthScoreEngine.ASSET_NPS));
+        assertEquals(20.0, sectors.get(XRaySummaryBuilder.SECTOR_OTHER).getWeightPct());
     }
 
     @Test
@@ -135,6 +140,13 @@ class XRaySummaryBuilderTest {
         assertEquals(35.0, classes.get(HealthScoreEngine.ASSET_ETF).getWeightPct());
         assertEquals(350_000.0, classes.get(HealthScoreEngine.ASSET_ETF).getValue());
         assertEquals(15.0, classes.get(HealthScoreEngine.ASSET_MUTUAL_FUND).getWeightPct());
+
+        Map<String, XRayDto.WeightSliceDto> sectors = byName(xray.getSectorWeights());
+        assertEquals(50.0, sectors.get("IT").getWeightPct());
+        assertEquals(35.0, sectors.get(HoldingInstrumentClassifier.SECTOR_ETF).getWeightPct());
+        assertEquals(15.0, sectors.get(HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND).getWeightPct());
+        double sum = sectors.values().stream().mapToDouble(XRayDto.WeightSliceDto::getWeightPct).sum();
+        assertTrue(Math.abs(sum - 100.0) < 0.51);
     }
 
     @Test
@@ -171,8 +183,43 @@ class XRaySummaryBuilderTest {
         assertEquals(100.0, xray.getSectorWeights().get(0).getValue());
     }
 
+    @Test
+    void mutualFundDematSectorAlias_mapsToMutualFunds() {
+        PortfolioIntelligenceSnapshot snapshot = PortfolioIntelligenceSnapshot.builder()
+                .portfolioId("fixture")
+                .holdings(List.of(
+                        holding("EQ1", 700_000, 70, "IT", "Soft", "LARGE_CAP", HealthScoreEngine.ASSET_EQUITY),
+                        holding("MFDEM", 300_000, 30, "Mutual_fund_demat", null, null, HealthScoreEngine.ASSET_MUTUAL_FUND)
+                ))
+                .totalValue(1_000_000)
+                .build();
+
+        Map<String, XRayDto.WeightSliceDto> sectors = byName(builder.build(snapshot).getSectorWeights());
+        assertEquals(30.0, sectors.get(HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND).getWeightPct());
+        assertNull(sectors.get("Mutual_fund_demat"));
+    }
+
+    @Test
+    void etfAssetClass_forcesEtfSectorEvenWhenMdSaysFinancialServices() {
+        PortfolioIntelligenceSnapshot snapshot = PortfolioIntelligenceSnapshot.builder()
+                .portfolioId("fixture")
+                .holdings(List.of(
+                        holding("NIFTYBEES", 400_000, 40, "Financial Services", "Banks", "LARGE_CAP",
+                                HealthScoreEngine.ASSET_ETF),
+                        holding("TCS", 600_000, 60, "Information Technology", "IT", "LARGE_CAP",
+                                HealthScoreEngine.ASSET_EQUITY)
+                ))
+                .totalValue(1_000_000)
+                .build();
+
+        Map<String, XRayDto.WeightSliceDto> sectors = byName(builder.build(snapshot).getSectorWeights());
+        assertEquals(40.0, sectors.get(HoldingInstrumentClassifier.SECTOR_ETF).getWeightPct());
+        assertEquals(60.0, sectors.get("Information Technology").getWeightPct());
+        assertNull(sectors.get("Financial Services"));
+    }
+
     private static Map<String, XRayDto.WeightSliceDto> byName(List<XRayDto.WeightSliceDto> slices) {
-        return slices.stream().collect(Collectors.toMap(XRayDto.WeightSliceDto::getName, s -> s));
+        return slices.stream().collect(Collectors.toMap(XRayDto.WeightSliceDto::getName, s -> s, (a, b) -> a));
     }
 
     private static PortfolioIntelligenceSnapshot.Holding holding(

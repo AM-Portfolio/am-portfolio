@@ -74,8 +74,7 @@ public class AggregatePortfolioFactory {
 
     /**
      * Display name → current book value for By-Portfolio X-Ray slices.
-     * A saved total above zero wins. A saved zero falls back to the line marks,
-     * so a book such as Zerodha is not dropped while its lines still have value.
+     * Live line marks win over stale stored portfolio.totalValue so Summary == X-Ray.
      * Duplicate names are split by owner so two Mirae books stay two bars.
      */
     public static Map<String, Double> brokerBookValues(List<PortfolioModelV1> portfolios) {
@@ -88,7 +87,7 @@ public class AggregatePortfolioFactory {
         for (PortfolioModelV1 p : books) {
             double stored = p.getTotalValue() != null ? p.getTotalValue() : 0.0;
             double lines = sumBookValue(p);
-            double value = stored > 0 ? stored : lines;
+            double value = lines > 0 ? lines : stored;
             if (value <= 0) {
                 continue;
             }
@@ -144,17 +143,20 @@ public class AggregatePortfolioFactory {
         if (portfolios == null || portfolios.isEmpty()) {
             return List.of();
         }
+        boolean hasRealBroker = false;
         boolean hasNonCdslBroker = false;
         for (PortfolioModelV1 p : portfolios) {
             if (p == null || p.getPortfolioKind() == PortfolioKind.DELETED) {
                 continue;
+            }
+            if (PortfolioKind.isRealBrokerBook(p.getPortfolioKind(), p.getBrokerType())) {
+                hasRealBroker = true;
             }
             if (!PortfolioKind.isBroker(p.getPortfolioKind())) {
                 continue;
             }
             if (p.getBrokerType() != null && !p.getBrokerType().isCdsl()) {
                 hasNonCdslBroker = true;
-                break;
             }
         }
         List<PortfolioModelV1> out = new ArrayList<>();
@@ -163,6 +165,13 @@ public class AggregatePortfolioFactory {
                 continue;
             }
             if (p.getPortfolioKind() == PortfolioKind.DELETED) {
+                continue;
+            }
+            // Soft-hide Demo when a real broker exists; otherwise Demo paints All/X-Ray.
+            if (PortfolioKind.isDemo(p.getPortfolioKind())) {
+                if (!hasRealBroker) {
+                    out.add(p);
+                }
                 continue;
             }
             if (!PortfolioKind.isBroker(p.getPortfolioKind())) {

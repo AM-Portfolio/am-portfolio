@@ -7,10 +7,13 @@ import com.am.common.amcommondata.service.PortfolioService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import com.portfolio.redis.service.PortfolioSummaryRedisService;
+import com.portfolio.redis.session.CashSessionClock;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -37,12 +40,16 @@ class NewUserPortfolioFallbackServiceTest {
 
     @Mock private PortfolioService portfolioService;
     @Mock private StringRedisTemplate redisTemplate;
+    @Mock private ObjectProvider<PortfolioSummaryRedisService> portfolioSummaryRedis;
+    @Mock private ObjectProvider<CashSessionClock> cashSessionClock;
     @Mock private ValueOperations<String, String> valueOperations;
     @InjectMocks private NewUserPortfolioFallbackService service;
 
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(service, "demoPortfolioId", TEMPLATE_ID);
+        lenient().when(portfolioSummaryRedis.getIfAvailable()).thenReturn(null);
+        lenient().when(cashSessionClock.getIfAvailable()).thenReturn(null);
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         lenient().when(valueOperations.get(anyString())).thenReturn(null);
     }

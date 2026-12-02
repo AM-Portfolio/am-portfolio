@@ -15,7 +15,7 @@ class HoldingInstrumentClassifierTest {
                 HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND,
                 HoldingInstrumentClassifier.resolveSector(null, "INF277KA1976", "INF277KA1976", "LIVE"));
         assertEquals(
-                HoldingInstrumentClassifier.PRODUCT_ETF,
+                HoldingInstrumentClassifier.PRODUCT_MUTUAL_FUND,
                 HoldingInstrumentClassifier.productClass("INF277KA1976", "INF277KA1976", "LIVE"));
         assertEquals(
                 HoldingInstrumentClassifier.PRODUCT_MUTUAL_FUND,
@@ -121,6 +121,35 @@ class HoldingInstrumentClassifierTest {
         assertTrue(HoldingInstrumentClassifier.isMissingSector("Unknown"));
         assertTrue(HoldingInstrumentClassifier.isMissingSector(null));
         assertFalse(HoldingInstrumentClassifier.isMissingSector("Information Technology"));
+    }
+
+    @Test
+    void equityTickerDropsPoisonedStickyEtfSector() {
+        assertNull(HoldingInstrumentClassifier.resolveSector(
+                HoldingInstrumentClassifier.SECTOR_ETF,
+                "TCS",
+                "INE467B01029",
+                "LIVE",
+                "equity",
+                "Tata Consultancy Services Limited"));
+        assertEquals(
+                "Information Technology",
+                HoldingInstrumentClassifier.resolveSector(
+                        "Information Technology",
+                        "TCS",
+                        "INE467B01029",
+                        "LIVE",
+                        "equity",
+                        "Tata Consultancy Services Limited"));
+        assertEquals(
+                HoldingInstrumentClassifier.SECTOR_ETF,
+                HoldingInstrumentClassifier.resolveSector(
+                        HoldingInstrumentClassifier.SECTOR_ETF,
+                        "NIFTYBEES",
+                        "INF204KB14I2",
+                        "LIVE",
+                        "mutual_fund_demat",
+                        "NIPPON INDIA ETF NIFTY 50 BEES"));
     }
 
     @Test

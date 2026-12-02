@@ -36,18 +36,22 @@ public class BrokerPortfolioDeleteService {
     private final PortfolioIntelligenceRedisService intelligenceRedisService;
     @Nullable
     private final PortfolioDeleteNotifier deleteNotifier;
+    @Nullable
+    private final com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService;
 
     public BrokerPortfolioDeleteService(
             PortfolioService portfolioService,
             PortfolioHoldingsRedisService holdingsRedisService,
             PortfolioSummaryRedisService summaryRedisService,
             PortfolioIntelligenceRedisService intelligenceRedisService,
-            @Autowired(required = false) PortfolioDeleteNotifier deleteNotifier) {
+            @Autowired(required = false) PortfolioDeleteNotifier deleteNotifier,
+            @Autowired(required = false) com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService) {
         this.portfolioService = portfolioService;
         this.holdingsRedisService = holdingsRedisService;
         this.summaryRedisService = summaryRedisService;
         this.intelligenceRedisService = intelligenceRedisService;
         this.deleteNotifier = deleteNotifier;
+        this.cacheInvalidationService = cacheInvalidationService;
     }
 
     /**
@@ -113,17 +117,25 @@ public class BrokerPortfolioDeleteService {
 
         String name = portfolio.getName();
         String idStr = id.toString();
+        String familyMemberId = portfolio.getFamilyMemberId();
 
+        // Phase 2.1 Sprint 1: Hard delete Mongo first
         portfolioService.deletePortfolioByIdAndOwner(idStr, ownerId);
 
-        holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
-        summaryRedisService.evictPortfolioSummary(ownerId, idStr);
-        if (name != null && !name.isBlank() && !name.equals(idStr)) {
-            holdingsRedisService.evictPortfolioHoldings(ownerId, name);
-            summaryRedisService.evictPortfolioSummary(ownerId, name);
+        // Phase 2.2 Sprint 1: Use centralized cache invalidation if available
+        if (cacheInvalidationService != null) {
+            cacheInvalidationService.invalidateAfterBookDelete(ownerId, idStr, name, familyMemberId);
+        } else {
+            // Fallback to old eviction (partial)
+            holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
+            summaryRedisService.evictPortfolioSummary(ownerId, idStr);
+            if (name != null && !name.isBlank() && !name.equals(idStr)) {
+                holdingsRedisService.evictPortfolioHoldings(ownerId, name);
+                summaryRedisService.evictPortfolioSummary(ownerId, name);
+            }
+            intelligenceRedisService.evict(idStr);
+            intelligenceRedisService.evictAggregateForUser(ownerId);
         }
-        intelligenceRedisService.evict(idStr);
-        intelligenceRedisService.evictAggregateForUser(ownerId);
 
         if (deleteNotifier != null) {
             deleteNotifier.notifyDeleted(ownerId, idStr, name, DELETE_SOURCE);
@@ -132,7 +144,8 @@ public class BrokerPortfolioDeleteService {
                     idStr);
         }
 
-        log.info("Broker portfolio deleted portfolioId={} ownerId={} name={}", idStr, ownerId, name);
+        log.info("Broker portfolio deleted portfolioId={} ownerId={} name={} (complete eviction={})", 
+                idStr, ownerId, name, cacheInvalidationService != null);
     }
 
     /**
@@ -177,17 +190,25 @@ public class BrokerPortfolioDeleteService {
 
         String name = portfolio.getName();
         String idStr = portfolio.getId() != null ? portfolio.getId().toString() : portfolioId;
+        String familyMemberId = portfolio.getFamilyMemberId();
 
+        // Phase 2.1 Sprint 1: Hard delete Mongo first
         portfolioService.deletePortfolioByIdAndOwner(idStr, ownerId);
 
-        holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
-        summaryRedisService.evictPortfolioSummary(ownerId, idStr);
-        if (name != null && !name.isBlank() && !name.equals(idStr)) {
-            holdingsRedisService.evictPortfolioHoldings(ownerId, name);
-            summaryRedisService.evictPortfolioSummary(ownerId, name);
+        // Phase 2.2 Sprint 1: Use centralized cache invalidation if available
+        if (cacheInvalidationService != null) {
+            cacheInvalidationService.invalidateAfterBookDelete(ownerId, idStr, name, familyMemberId);
+        } else {
+            // Fallback to old eviction (partial)
+            holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
+            summaryRedisService.evictPortfolioSummary(ownerId, idStr);
+            if (name != null && !name.isBlank() && !name.equals(idStr)) {
+                holdingsRedisService.evictPortfolioHoldings(ownerId, name);
+                summaryRedisService.evictPortfolioSummary(ownerId, name);
+            }
+            intelligenceRedisService.evict(idStr);
+            intelligenceRedisService.evictAggregateForUser(ownerId);
         }
-        intelligenceRedisService.evict(idStr);
-        intelligenceRedisService.evictAggregateForUser(ownerId);
 
         if (deleteNotifier != null) {
             deleteNotifier.notifyDeleted(ownerId, idStr, name, DELETE_SOURCE);
@@ -196,6 +217,7 @@ public class BrokerPortfolioDeleteService {
                     idStr);
         }
 
-        log.info("Broker portfolio deleted (document id) portfolioId={} ownerId={} name={}", idStr, ownerId, name);
+        log.info("Broker portfolio deleted (document id) portfolioId={} ownerId={} name={} (complete eviction={})", 
+                idStr, ownerId, name, cacheInvalidationService != null);
     }
 }

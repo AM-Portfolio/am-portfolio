@@ -3,6 +3,7 @@ package com.portfolio.kafka.consumer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -31,6 +32,7 @@ import com.portfolio.service.intraday.IntradayCandleWarmService;
 import com.am.common.amcommondata.model.family.FamilyMember;
 import com.portfolio.service.portfolio.PortfolioHoldingsService;
 import com.portfolio.service.portfolio.PortfolioIntradayService;
+import com.portfolio.service.portfolio.PortfolioSummaryWarmService;
 import com.portfolio.service.resolver.PortfolioEquitySymbolNormalizer;
 import com.portfolio.service.scheduler.PortfolioHistoryJobService;
 
@@ -80,6 +82,7 @@ public class PortfolioUpdateConsumerService {
     private final PortfolioEventPublisher       portfolioEventPublisher;
     private final PortfolioHoldingsRedisService portfolioHoldingsRedisService;
     private final com.portfolio.redis.service.PortfolioSummaryRedisService portfolioSummaryRedisService;
+    private final com.portfolio.redis.service.PortfolioHeatmapRedisService portfolioHeatmapRedisService;
     private final com.portfolio.redis.service.ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
     private final com.portfolio.redis.service.PortfolioIntelligenceRedisService portfolioIntelligenceRedisService;
     private final PortfolioEquitySymbolNormalizer portfolioEquitySymbolNormalizer;
@@ -92,6 +95,7 @@ public class PortfolioUpdateConsumerService {
     private final NpsImportService              npsImportService;
     private final FamilyMemberService           familyMemberService;
     private final PortfolioHoldingsService      portfolioHoldingsService;
+    private final ObjectProvider<PortfolioSummaryWarmService> summaryWarmService;
 
     @Value("${app.kafka.portfolio.consumer.id:am-portfolio-consumer-group}")
     private String consumerGroupId;
@@ -287,12 +291,17 @@ public class PortfolioUpdateConsumerService {
             }
             portfolioHoldingsService.evictPaintCacheForUser(saved.getOwner());
             portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
+            portfolioHeatmapRedisService.evictForUser(saved.getOwner());
             if (portfolioId != null) {
                 portfolioIntelligenceRedisService.evict(portfolioId);
             }
             portfolioIntelligenceRedisService.evictAggregateForUser(saved.getOwner());
             activeMarketSymbolPublisher.publishFromPortfolio(saved);
             enqueueDocumentHistoryAndWarmIntraday(saved, portfolioId);
+            PortfolioSummaryWarmService warm = summaryWarmService.getIfAvailable();
+            if (warm != null) {
+                warm.warmUserAsync(saved.getOwner());
+            }
         }
         publishUpdate(saved, event.getSource(), event.getPortfolioId());
     }
@@ -417,6 +426,7 @@ public class PortfolioUpdateConsumerService {
             if (portfolioUuid != null) {
                 portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioUuid);
                 portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioUuid);
+                portfolioHeatmapRedisService.evictForUser(owner);
                 portfolioIntelligenceRedisService.evict(portfolioUuid);
                 portfolioIntelligenceRedisService.evictAggregateForUser(owner);
             }
@@ -455,6 +465,7 @@ public class PortfolioUpdateConsumerService {
                         saved.getOwner(), "all:" + saved.getFamilyMemberId());
             }
             portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
+            portfolioHeatmapRedisService.evictForUser(saved.getOwner());
             if (portfolioId != null) {
                 portfolioIntelligenceRedisService.evict(portfolioId);
             }

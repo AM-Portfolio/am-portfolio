@@ -4,7 +4,9 @@ import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.portfolio.marketdata.client.MarketCalendarClient;
@@ -21,6 +23,7 @@ import lombok.extern.slf4j.Slf4j;
 public class DefaultCashSessionClock implements CashSessionClock {
 
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+    private static final LocalTime SESSION_START = LocalTime.of(9, 15);
     private static final String EXCHANGE = "NSE";
     private static final Duration STATUS_TTL = Duration.ofSeconds(60);
     private static final Duration STATUS_NEGATIVE_TTL = Duration.ofSeconds(15);
@@ -64,6 +67,15 @@ public class DefaultCashSessionClock implements CashSessionClock {
             return weekdayFallback(sessionDate().minusDays(1));
         }
         return findLastOpenSessionOnOrBefore(sessionDate().minusDays(1));
+    }
+
+    @Override
+    public LocalDate priorSessionDateAt(ZonedDateTime quoteTimeIst) {
+        ZonedDateTime ist = quoteTimeIst.withZoneSameInstant(IST);
+        LocalDate date = ist.toLocalDate();
+        boolean sessionStarted = !ist.toLocalTime().isBefore(SESSION_START) && isSessionOpenDay(date);
+        LocalDate quoteSession = sessionStarted ? date : findLastOpenSessionOnOrBefore(date.minusDays(1));
+        return findLastOpenSessionOnOrBefore(quoteSession.minusDays(1));
     }
 
     private CachedStatus resolveStatus() {

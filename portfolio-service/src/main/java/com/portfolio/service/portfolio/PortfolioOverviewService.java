@@ -33,12 +33,17 @@ import com.am.common.amcommondata.model.enums.PortfolioKind;
 import com.am.observability.flow.FlowLogger;
 import com.am.common.amcommondata.service.PortfolioSnapshotService;
 import com.am.common.amcommondata.model.PortfolioSnapshotModel;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.stream.Collectors;
 
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+
 import lombok.extern.slf4j.Slf4j;
 
 @Service
@@ -72,6 +77,78 @@ public class PortfolioOverviewService {
     @org.springframework.lang.Nullable
     private final AccountsHubService accountsHubService;
 
+    @org.springframework.lang.Nullable
+    private final PortfolioSummaryWarmService summaryWarmService;
+
+    /** While cash is open, LIVE summaries stick this long then reprice (seconds). */
+    @Value("${spring.data.redis.portfolio-summary.cash-hours-ttl:90}")
+    private int summaryCashHoursTtlSeconds = 90;
+
+    private static final long SUMMARY_PAINT_TTL_MS = 35_000L;
+    private final java.util.concurrent.ConcurrentHashMap<String, SummaryPaintCache> summaryPaintCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<PortfolioSummaryV1>> summaryInFlight =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private record SummaryPaintCache(PortfolioSummaryV1 value, long expiresAtMs) {}
+
+    private static String summaryFlightKey(String userId, TimeInterval interval, String portfolioId) {
+        String intervalCode = interval != null ? interval.getCode() : "all";
+        String book = portfolioId != null && !portfolioId.isBlank() ? portfolioId : "all";
+        return userId + "|" + intervalCode + "|" + book;
+    }
+
+    private PortfolioSummaryV1 freshSummaryPaint(String userId, TimeInterval interval, String portfolioId) {
+        if (userId == null) return null;
+        String key = summaryFlightKey(userId, interval, portfolioId);
+        SummaryPaintCache entry = summaryPaintCache.get(key);
+        if (entry != null && System.currentTimeMillis() < entry.expiresAtMs()) {
+            return entry.value();
+        }
+        if (entry != null) {
+            summaryPaintCache.remove(key, entry);
+        }
+        return null;
+    }
+
+    private void rememberSummaryPaint(String userId, TimeInterval interval, String portfolioId, PortfolioSummaryV1 value) {
+        if (userId == null || value == null) return;
+        summaryPaintCache.put(
+                summaryFlightKey(userId, interval, portfolioId),
+                new SummaryPaintCache(value, System.currentTimeMillis() + SUMMARY_PAINT_TTL_MS));
+    }
+
+    private PortfolioSummaryV1 coalesceSummary(
+            String userId,
+            TimeInterval interval,
+            String portfolioId,
+            java.util.function.Supplier<PortfolioSummaryV1> loader) {
+        String key = summaryFlightKey(userId, interval, portfolioId);
+        java.util.concurrent.CompletableFuture<PortfolioSummaryV1> created = new java.util.concurrent.CompletableFuture<>();
+        java.util.concurrent.CompletableFuture<PortfolioSummaryV1> existing = summaryInFlight.putIfAbsent(key, created);
+        if (existing != null) {
+            try {
+                return existing.join();
+            } catch (Exception e) {
+                log.warn("Coalesced summary join failed key={}: {}", key, e.getMessage());
+                return loader.get();
+            }
+        }
+        try {
+            PortfolioSummaryV1 result = loader.get();
+            created.complete(result);
+            return result;
+        } catch (RuntimeException e) {
+            created.completeExceptionally(e);
+            throw e;
+        } catch (Exception e) {
+            created.completeExceptionally(e);
+            throw new RuntimeException(e);
+        } finally {
+            summaryInFlight.remove(key, created);
+        }
+    }
+
     public PortfolioOverviewService(
             PortfolioService portfolioService,
             PortfolioHoldingsService portfolioHoldingsService,
@@ -85,7 +162,8 @@ public class PortfolioOverviewService {
             @org.springframework.lang.Nullable CashSessionClock cashSessionClock,
             @org.springframework.lang.Nullable MarketDataApiConfig marketDataApiConfig,
             @org.springframework.lang.Nullable NewUserPortfolioFallbackService newUserPortfolioFallbackService,
-            @org.springframework.lang.Nullable AccountsHubService accountsHubService) {
+            @org.springframework.lang.Nullable AccountsHubService accountsHubService,
+            @org.springframework.lang.Nullable PortfolioSummaryWarmService summaryWarmService) {
         this.portfolioService = portfolioService;
         this.portfolioHoldingsService = portfolioHoldingsService;
         this.portfolioMapper = portfolioMapper;
@@ -99,9 +177,13 @@ public class PortfolioOverviewService {
         this.marketDataApiConfig = marketDataApiConfig;
         this.newUserPortfolioFallbackService = newUserPortfolioFallbackService;
         this.accountsHubService = accountsHubService;
+        this.summaryWarmService = summaryWarmService;
     }
 
-    /** Soft-hide Demo when real broker books exist, then keep BROKER rows only for aggregates. */
+    /**
+     * Soft-hide Demo when real broker books exist. Otherwise keep DEMO so All/Summary
+     * match the list for demo-only users (same scope as AggregatePortfolioFactory).
+     */
     private List<PortfolioModelV1> brokerBooksForUser(String userId) {
         if (newUserPortfolioFallbackService != null) {
             try {
@@ -114,9 +196,42 @@ public class PortfolioOverviewService {
         if (portfolios == null || portfolios.isEmpty()) {
             return List.of();
         }
-        return portfolios.stream()
-                .filter(p -> p != null && PortfolioKind.isBroker(p.getPortfolioKind()))
-                .collect(Collectors.toList());
+        // Same CDSL/demo/DELETED scope as AggregatePortfolioFactory.filterBrokers (X-Ray).
+        boolean hasRealBroker = false;
+        boolean hasNonCdslBroker = false;
+        for (PortfolioModelV1 p : portfolios) {
+            if (p == null || p.getPortfolioKind() == PortfolioKind.DELETED) {
+                continue;
+            }
+            if (PortfolioKind.isRealBrokerBook(p.getPortfolioKind(), p.getBrokerType())) {
+                hasRealBroker = true;
+            }
+            if (PortfolioKind.isBroker(p.getPortfolioKind())
+                    && p.getBrokerType() != null
+                    && !p.getBrokerType().isCdsl()) {
+                hasNonCdslBroker = true;
+            }
+        }
+        List<PortfolioModelV1> out = new java.util.ArrayList<>();
+        for (PortfolioModelV1 p : portfolios) {
+            if (p == null || p.getPortfolioKind() == PortfolioKind.DELETED) {
+                continue;
+            }
+            if (PortfolioKind.isDemo(p.getPortfolioKind())) {
+                if (!hasRealBroker) {
+                    out.add(p);
+                }
+                continue;
+            }
+            if (!PortfolioKind.isBroker(p.getPortfolioKind())) {
+                continue;
+            }
+            if (hasNonCdslBroker && p.getBrokerType() != null && p.getBrokerType().isCdsl()) {
+                continue;
+            }
+            out.add(p);
+        }
+        return out;
     }
 
     public PortfolioSummaryV1 overviewPortfolio(String userId, TimeInterval interval) {
@@ -134,75 +249,70 @@ public class PortfolioOverviewService {
                 log.warn("Demo lifecycle on overview cache path failed for {}: {}", userId, e.getMessage());
             }
         }
-        Optional<PortfolioSummaryV1> cachedSummary = getCachedSummary(userId, interval, cacheId);
-        if (cachedSummary.isPresent()) {
-            log.info("Returning cached portfolio summary for user: {} (with price overlay)", userId);
-            return applyHubResidualHeadline(
-                    repriceCachedSummary(cachedSummary.get(), userId, cacheId, interval),
-                    userId,
-                    persona);
+        markSummaryActive(userId);
+        PortfolioSummaryV1 painted = freshSummaryPaint(userId, interval, cacheId);
+        if (painted != null) {
+            return painted;
         }
+        return coalesceSummary(userId, interval, cacheId, () -> {
+            PortfolioSummaryV1 paintedInside = freshSummaryPaint(userId, interval, cacheId);
+            if (paintedInside != null) {
+                return paintedInside;
+            }
+            Optional<PortfolioSummaryV1> cachedSummary = getCachedSummary(userId, interval, cacheId);
+            if (cachedSummary.isPresent()) {
+                PortfolioSummaryV1 resolved = resolveCachedOrLive(
+                        cachedSummary.get(), userId, cacheId, interval);
+                if (resolved != null) {
+                    afterSummaryServed(userId, cacheId, interval, resolved);
+                    rememberSummaryPaint(userId, interval, cacheId, resolved);
+                    return resolved;
+                }
+            }
 
-        log.info("Cache miss for portfolio summary - User: {}, fetching from source", userId);
-        var portfolios = brokerBooksForUser(userId).stream()
-                .filter(p -> com.am.common.amcommondata.model.family.HoldingsPersona.matches(p.getFamilyMemberId(), persona))
-                .collect(Collectors.toList());
-        log.info("Retrieved {} BROKER portfolios for user: {}", portfolios.size(), userId);
+            log.info("Cache miss for portfolio summary - User: {}, fetching from source", userId);
+            var portfolios = brokerBooksForUser(userId).stream()
+                    .filter(p -> com.am.common.amcommondata.model.family.HoldingsPersona.matches(p.getFamilyMemberId(), persona))
+                    .collect(Collectors.toList());
+            log.info("Retrieved {} BROKER portfolios for user: {}", portfolios.size(), userId);
 
-        if (portfolios.isEmpty()) {
-            log.info("No portfolios found for user: {} - Returning hub residual summary", userId);
-            com.portfolio.model.portfolio.v1.PortfolioSummaryV1 emptySummary = new com.portfolio.model.portfolio.v1.PortfolioSummaryV1();
-            emptySummary.setCurrentValue(0.0);
-            emptySummary.setInvestmentValue(0.0);
-            emptySummary.setTotalGainLoss(0.0);
-            emptySummary.setTotalGainLossPercentage(0.0);
-            emptySummary.setTodayGainLoss(0.0);
-            emptySummary.setTodayGainLossPercentage(0.0);
-            emptySummary.setTotalAssets(0);
-            emptySummary.setGainersCount(0);
-            emptySummary.setLosersCount(0);
-            emptySummary.setTodayGainersCount(0);
-            emptySummary.setTodayLosersCount(0);
-            emptySummary.setBrokerPortfolios(new java.util.HashMap<>());
-            emptySummary.setMarketCapHoldings(new java.util.HashMap<>());
-            emptySummary.setSectorialHoldings(new java.util.HashMap<>());
-            return applyHubResidualHeadline(emptySummary, userId, persona);
-        }
+            if (portfolios.isEmpty()) {
+                log.info("No portfolios found for user: {} - Returning empty live summary", userId);
+                com.portfolio.model.portfolio.v1.PortfolioSummaryV1 emptySummary = new com.portfolio.model.portfolio.v1.PortfolioSummaryV1();
+                emptySummary.setCurrentValue(0.0);
+                emptySummary.setInvestmentValue(null);
+                emptySummary.setTotalGainLoss(null);
+                emptySummary.setTotalGainLossPercentage(null);
+                emptySummary.setTodayGainLoss(null);
+                emptySummary.setTodayGainLossPercentage(null);
+                emptySummary.setTotalAssets(0);
+                emptySummary.setGainersCount(0);
+                emptySummary.setLosersCount(0);
+                emptySummary.setTodayGainersCount(0);
+                emptySummary.setTodayLosersCount(0);
+                emptySummary.setBrokerPortfolios(new java.util.HashMap<>());
+                emptySummary.setMarketCapHoldings(new java.util.HashMap<>());
+                emptySummary.setSectorialHoldings(new java.util.HashMap<>());
+                return emptySummary;
+            }
 
-        PortfolioSummaryV1 finalSummary = buildPortfolioSummary(portfolios, userId, cacheId, interval);
-        return applyHubResidualHeadline(finalSummary, userId, persona);
+            PortfolioSummaryV1 built = buildPortfolioSummary(portfolios, userId, cacheId, interval);
+            afterSummaryServed(userId, cacheId, interval, built);
+            rememberSummaryPaint(userId, interval, cacheId, built);
+            return built;
+        });
         } catch (Exception e) {
             log.error("Error in overviewPortfolio", e);
             throw e;
         }
     }
 
-    /** Headline currentValue = hub residual+NPS; day P&amp;L stays from painted books. */
+    /**
+     * Hub residual must not replace live calculator NAV (Summary == X-Ray SoT).
+     * Kept as a no-op so call sites / tests can migrate off the old headline override.
+     */
     private PortfolioSummaryV1 applyHubResidualHeadline(
             PortfolioSummaryV1 summary, String userId, String persona) {
-        if (summary == null || accountsHubService == null) {
-            return summary;
-        }
-        try {
-            double hubWealth = accountsHubService.wealthForPersona(userId, persona);
-            if (hubWealth > 0) {
-                Double bookValue = summary.getCurrentValue();
-                summary.setCurrentValue(Math.round(hubWealth * 100.0) / 100.0);
-                // Hub wealth is not the same universe as broker cost basis — never keep
-                // partial book Invested/Return on an inflated All headline.
-                boolean complete = Boolean.TRUE.equals(summary.getCostBasisComplete());
-                boolean hubMovedValue = bookValue != null && bookValue > 0
-                        && Math.abs(hubWealth - bookValue) / bookValue > 0.02;
-                if (!complete || hubMovedValue) {
-                    summary.setInvestmentValue(null);
-                    summary.setTotalGainLoss(null);
-                    summary.setTotalGainLossPercentage(null);
-                    summary.setCostBasisComplete(false);
-                }
-            }
-        } catch (Exception e) {
-            log.warn("Hub residual headline failed for user={}: {}", userId, e.getMessage());
-        }
         return summary;
     }
 
@@ -242,32 +352,49 @@ public class PortfolioOverviewService {
                 log.warn("Blank portfolioId provided for specific portfolio overview - User: {}", userId);
                 throw new IllegalArgumentException("portfolioId cannot be blank");
             }
-            Optional<PortfolioSummaryV1> cachedSummary = getCachedSummary(userId, interval, portfolioId);
-            if (cachedSummary.isPresent()) {
-                log.info("Returning cached portfolio summary for user: {} and portfolio: {} (with price overlay)",
-                        userId, portfolioId);
-                return repriceCachedSummary(cachedSummary.get(), userId, portfolioId, interval);
+            markSummaryActive(userId);
+            PortfolioSummaryV1 painted = freshSummaryPaint(userId, interval, portfolioId);
+            if (painted != null) {
+                return painted;
             }
-            
-            log.info("Cache miss for specific portfolio summary - User: {}, Portfolio: {}, fetching from source", userId, portfolioId);
-        java.util.UUID id;
-        try {
-            id = java.util.UUID.fromString(portfolioId);
-        } catch (IllegalArgumentException ex) {
-            log.warn("Invalid portfolioId for overview: {}", portfolioId);
-            return null;
-        }
-        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
-        if (portfolio == null || portfolio.getOwner() == null || !portfolio.getOwner().equals(userId)) {
-            log.warn("No portfolio found with ID: {} for user: {}", portfolioId, userId);
-            return null;
-        }
-        var filteredPortfolios = java.util.List.of(portfolio);
+            return coalesceSummary(userId, interval, portfolioId, () -> {
+                PortfolioSummaryV1 paintedInside = freshSummaryPaint(userId, interval, portfolioId);
+                if (paintedInside != null) {
+                    return paintedInside;
+                }
+                Optional<PortfolioSummaryV1> cachedSummary = getCachedSummary(userId, interval, portfolioId);
+                if (cachedSummary.isPresent()) {
+                    PortfolioSummaryV1 resolved = resolveCachedOrLive(
+                            cachedSummary.get(), userId, portfolioId, interval);
+                    if (resolved != null) {
+                        afterSummaryServed(userId, portfolioId, interval, resolved);
+                        rememberSummaryPaint(userId, interval, portfolioId, resolved);
+                        return resolved;
+                    }
+                }
 
-        log.info("Found portfolio {} for user: {}", portfolioId, userId);
+                log.info("Cache miss for specific portfolio summary - User: {}, Portfolio: {}, fetching from source", userId, portfolioId);
+                java.util.UUID id;
+                try {
+                    id = java.util.UUID.fromString(portfolioId);
+                } catch (IllegalArgumentException ex) {
+                    log.warn("Invalid portfolioId for overview: {}", portfolioId);
+                    return null;
+                }
+                PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
+                if (portfolio == null || portfolio.getOwner() == null || !portfolio.getOwner().equals(userId)) {
+                    log.warn("No portfolio found with ID: {} for user: {}", portfolioId, userId);
+                    return null;
+                }
+                var filteredPortfolios = java.util.List.of(portfolio);
 
-        PortfolioSummaryV1 finalSummary = buildPortfolioSummary(filteredPortfolios, userId, portfolioId, interval);
-        return finalSummary;
+                log.info("Found portfolio {} for user: {}", portfolioId, userId);
+
+                PortfolioSummaryV1 finalSummary = buildPortfolioSummary(filteredPortfolios, userId, portfolioId, interval);
+                afterSummaryServed(userId, portfolioId, interval, finalSummary);
+                rememberSummaryPaint(userId, interval, portfolioId, finalSummary);
+                return finalSummary;
+            });
         } catch (Exception e) {
             log.error("Error in specific overviewPortfolio", e);
             throw e;
@@ -362,6 +489,7 @@ public class PortfolioOverviewService {
 
         List<com.portfolio.model.portfolio.EquityHoldings> equityHoldings = null;
         com.portfolio.model.portfolio.PortfolioHoldings pricedHoldings = null;
+        final boolean forceRefresh = shouldForceLiveMarks();
         if (userId != null) {
             try {
                 if (portfolioId != null && portfolioId.startsWith("all:")) {
@@ -399,6 +527,16 @@ public class PortfolioOverviewService {
             summary.setPriceFreshness(pricedHoldings.getPriceFreshness());
             summary.setPriceSource(pricedHoldings.getPriceSource());
             summary.setSessionDate(pricedHoldings.getSessionDate());
+        } else if (!forceRefresh) {
+            summary.setPriceFreshness("AS_OF");
+            summary.setPriceSource("CACHED");
+            if (cashSessionClock != null) {
+                try {
+                    summary.setSessionDate(cashSessionClock.sessionDate());
+                } catch (Exception e) {
+                    log.debug("[Overview] session date unavailable for cached summary: {}", e.getMessage());
+                }
+            }
         }
         return summary;
     }
@@ -420,22 +558,35 @@ public class PortfolioOverviewService {
         PortfolioCalculator.applyCostBasisCompleteness(summary, complete);
     }
 
-    private PortfolioSummaryV1 repriceCachedSummary(
+    /**
+     * Overlay Redis/Mongo summary with live holdings marks. Empty on failure so callers cold-build
+     * instead of returning stale KPIs (Portfolio 1.31Cr then Dashboard 1.38Cr bounce).
+     */
+    private Optional<PortfolioSummaryV1> repriceCachedSummary(
             PortfolioSummaryV1 cached, String userId, String portfolioId, TimeInterval interval) {
         try {
-            com.portfolio.model.portfolio.PortfolioHoldings ph = portfolioId == null
-                    ? portfolioHoldingsService.getPortfolioHoldings(userId, interval, true)
-                    : portfolioHoldingsService.getPortfolioHoldings(userId, portfolioId, interval, true);
+            final boolean forceRefresh = shouldForceLiveMarks();
+            // Persona aggregate cache ids (all:…) use the user-wide holdings path.
+            final boolean aggregate = portfolioId == null
+                    || portfolioId.isBlank()
+                    || portfolioId.startsWith("all:");
+            com.portfolio.model.portfolio.PortfolioHoldings ph = aggregate
+                    ? portfolioHoldingsService.getPortfolioHoldings(userId, interval, forceRefresh)
+                    : portfolioHoldingsService.getPortfolioHoldings(userId, portfolioId, interval, forceRefresh);
             if (ph == null || ph.getEquityHoldings() == null || ph.getEquityHoldings().isEmpty()) {
-                // Still freeze day P&L from snapshots when holdings reprice is unavailable.
-                applySessionDayGainLossIfMissing(cached, userId, portfolioId, interval);
-                ensureOverallTotalGainLoss(cached);
-                return cached;
+                log.info("Summary reprice miss: no enriched holdings user={} portfolio={}",
+                        userId, portfolioId);
+                return Optional.empty();
             }
             // Never keep a stale cached invested figure (old Zerodha / Demo) over live holdings.
             // When cost is unknown, keep investmentValue null (not 0.0) so UI hides Invested/Return.
             double investmentValue = PortfolioCalculator.sumInvestmentBasis(ph.getEquityHoldings());
             PortfolioSummaryV1 live = portfolioCalculator.calculateSummary(ph.getEquityHoldings(), investmentValue);
+            if (live.getCurrentValue() == null || live.getCurrentValue() <= 0) {
+                log.info("Summary reprice miss: live currentValue empty user={} portfolio={}",
+                        userId, portfolioId);
+                return Optional.empty();
+            }
             cached.setInvestmentValue(live.getInvestmentValue() != null
                     ? live.getInvestmentValue()
                     : (investmentValue > 0 ? investmentValue : null));
@@ -461,12 +612,16 @@ public class PortfolioOverviewService {
             applyTimeframeGainLoss(cached, userId, portfolioId, interval);
             applySessionDayGainLossIfMissing(cached, userId, portfolioId, interval);
             ensureOverallTotalGainLoss(cached);
-            return cached;
+            if (portfolioSummaryRedisService != null) {
+                portfolioSummaryRedisService.cachePortfolioSummary(cached, userId, interval, portfolioId);
+            }
+            if (portfolioSummaryMongoService != null) {
+                portfolioSummaryMongoService.cachePortfolioSummary(cached, userId, interval, portfolioId);
+            }
+            return Optional.of(cached);
         } catch (Exception e) {
-            log.warn("Summary price overlay failed; serving cached KPIs: {}", e.getMessage());
-            applySessionDayGainLossIfMissing(cached, userId, portfolioId, interval);
-            ensureOverallTotalGainLoss(cached);
-            return cached;
+            log.warn("Summary price overlay failed; cold-building instead of cached KPIs: {}", e.getMessage());
+            return Optional.empty();
         }
     }
 
@@ -803,18 +958,34 @@ public class PortfolioOverviewService {
         }
 
         LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
-        // EQ + forceRefresh: STOCK enum and cached empty waves return 0/N for many Upstox names.
-        Map<String, MarketData> hist = fetchDailyHistForPriorClose(querySymbols, today);
-        if (hist.isEmpty()) {
-            List<String> isins = new ArrayList<>();
-            for (EquityHoldings h : ph.getEquityHoldings()) {
-                if (h.getIsin() != null && !h.getIsin().isBlank()) {
-                    addQuerySymbol(isins, h.getIsin());
-                }
-            }
-            if (!isins.isEmpty()) {
-                hist = fetchDailyHistForPriorClose(isins, today);
-            }
+        // Soft-bound hist: quote previousClose already covers most books after reprice.
+        // Never stack a multi-tens-of-seconds hist wave on the KPI request path.
+        Map<String, MarketData> hist = Map.of();
+        try {
+            hist = java.util.concurrent.CompletableFuture
+                    .supplyAsync(() -> {
+                        Map<String, MarketData> first = fetchDailyHistForPriorClose(querySymbols, today);
+                        if (first != null && !first.isEmpty()) {
+                            return first;
+                        }
+                        List<String> isins = new ArrayList<>();
+                        for (EquityHoldings h : ph.getEquityHoldings()) {
+                            if (h.getIsin() != null && !h.getIsin().isBlank()) {
+                                addQuerySymbol(isins, h.getIsin());
+                            }
+                        }
+                        return isins.isEmpty() ? Map.<String, MarketData>of()
+                                : fetchDailyHistForPriorClose(isins, today);
+                    })
+                    .orTimeout(800, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .exceptionally(ex -> {
+                        log.info("[Overview] day-P&L hist soft-timeout: {}", ex.getMessage());
+                        return Map.of();
+                    })
+                    .join();
+        } catch (Exception e) {
+            log.debug("[Overview] day-P&L hist skipped: {}", e.getMessage());
+            hist = Map.of();
         }
 
         double daySum = 0.0;
@@ -918,6 +1089,100 @@ public class PortfolioOverviewService {
             log.debug("[Overview] priorSessionDate unavailable: {}", e.getMessage());
         }
         return null;
+    }
+
+    private boolean shouldForceLiveMarks() {
+        if (cashSessionClock == null) {
+            return true;
+        }
+        try {
+            return cashSessionClock.isCashOpen();
+        } catch (Exception e) {
+            log.debug("[Overview] cash open status unavailable, disable force refresh: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Off-hours: sticky AS_OF / document NAV for the Redis TTL.
+     * Cash hours: LIVE sticky for cash-hours-ttl only; never serve AS_OF/document (reprice or cold-build).
+     * Returns null when cash is open and reprice missed so callers cold-build.
+     */
+    private PortfolioSummaryV1 resolveCachedOrLive(
+            PortfolioSummaryV1 cached, String userId, String portfolioId, TimeInterval interval) {
+        if (!shouldForceLiveMarks()) {
+            log.info("Returning sticky cached summary outside cash hours user={} portfolio={}",
+                    userId, portfolioId);
+            return cached;
+        }
+        if (isLiveCachedFresh(cached)) {
+            log.info("Returning live-sticky summary within cash-hours TTL user={} portfolio={}",
+                    userId, portfolioId);
+            return cached;
+        }
+        // Cash open: AS_OF / document NAV must not be returned from cache.
+        Optional<PortfolioSummaryV1> live = repriceCachedSummary(cached, userId, portfolioId, interval);
+        if (live.isPresent()) {
+            log.info("Returning live-repriced summary user={} portfolio={}", userId, portfolioId);
+            return live.get();
+        }
+        log.info("Cached summary reprice missed user={} portfolio={} - cold building",
+                userId, portfolioId);
+        return null;
+    }
+
+    private void markSummaryActive(String userId) {
+        if (summaryWarmService == null || userId == null || userId.isBlank()) {
+            return;
+        }
+        try {
+            summaryWarmService.markActive(userId);
+        } catch (Exception e) {
+            log.debug("[Overview] markActive skipped: {}", e.getMessage());
+        }
+    }
+
+    private void afterSummaryServed(
+            String userId, String portfolioId, TimeInterval interval, PortfolioSummaryV1 summary) {
+        if (summaryWarmService == null || summary == null || userId == null) {
+            return;
+        }
+        try {
+            summaryWarmService.markActive(userId);
+            if (summaryWarmService.isWarming()) {
+                return;
+            }
+            // Prefetch siblings so All <-> book switches stay Redis-hot.
+            if (shouldForceLiveMarks()) {
+                summaryWarmService.warmSiblingsAsync(userId, portfolioId, interval);
+            }
+        } catch (Exception e) {
+            log.debug("[Overview] sibling warm skipped: {}", e.getMessage());
+        }
+    }
+
+    private boolean isLiveCachedFresh(PortfolioSummaryV1 cached) {
+        if (cached == null || cached.getLastUpdated() == null) {
+            return false;
+        }
+        String freshness = cached.getPriceFreshness();
+        if (freshness == null || !"LIVE".equalsIgnoreCase(freshness)) {
+            // AS_OF / document NAV must not stick through the cash session.
+            return false;
+        }
+        int ttl = summaryCashHoursTtlSeconds > 0 ? summaryCashHoursTtlSeconds : 90;
+        long ageSec = ageSeconds(cached.getLastUpdated());
+        return ageSec >= 0 && ageSec <= ttl;
+    }
+
+    private static long ageSeconds(LocalDateTime lastUpdated) {
+        Instant now = Instant.now();
+        Instant ist = lastUpdated.atZone(ZoneId.of("Asia/Kolkata")).toInstant();
+        long ageIst = Duration.between(ist, now).getSeconds();
+        if (ageIst >= 0 && ageIst < Duration.ofDays(2).getSeconds()) {
+            return ageIst;
+        }
+        return Duration.between(lastUpdated.toInstant(ZoneOffset.UTC), now).getSeconds();
     }
 
     private String equityInstrumentPrefix() {

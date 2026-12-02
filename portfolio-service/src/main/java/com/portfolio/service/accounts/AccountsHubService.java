@@ -121,10 +121,26 @@ public class AccountsHubService {
     }
 
     public AccountsHubModel hubForUser(String userId) {
-        // All personas stamped with familyMemberId (null = primary).
+        List<FamilyMember> members = familyMemberService.listForOwner(userId);
+        java.util.Set<String> activeFamilyIds = members == null
+                ? java.util.Set.of()
+                : members.stream()
+                        .filter(m -> m != null && m.getId() != null && !m.getId().isBlank())
+                        .map(FamilyMember::getId)
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+
+        // All personas stamped with familyMemberId (null = primary). Drop orphan stamps
+        // (deleted soft-family ids) so Users/All NAV never includes Priyanchu leftovers.
         List<DematAccountModel> demat = new ArrayList<>(
                 casImportService.accountsForOwnerAllPersonas(userId));
-        List<NpsDocumentMeta> npsAccounts = npsImportService.listMetasForOwner(userId);
+        demat.removeIf(a -> a != null && isOrphanFamilyTag(a.getFamilyMemberId(), activeFamilyIds));
+
+        List<NpsDocumentMeta> rawNps = npsImportService.listMetasForOwner(userId);
+        final List<NpsDocumentMeta> npsAccounts = rawNps == null
+                ? List.of()
+                : rawNps.stream()
+                        .filter(m -> m == null || !isOrphanFamilyTag(m.getFamilyMemberId(), activeFamilyIds))
+                        .toList();
         NpsDocumentMeta nps = npsAccounts.stream()
                 .filter(m -> m != null && (m.getFamilyMemberId() == null || m.getFamilyMemberId().isBlank()))
                 .findFirst()
@@ -140,6 +156,9 @@ public class AccountsHubService {
         List<PortfolioModelV1> xirrBooks = new ArrayList<>();
         for (PortfolioModelV1 p : portfolios) {
             if (p == null || isCdslAggregator(p)) {
+                continue;
+            }
+            if (isOrphanFamilyTag(p.getFamilyMemberId(), activeFamilyIds)) {
                 continue;
             }
             rows.add(toPortfolioRow(p));
@@ -180,7 +199,6 @@ public class AccountsHubService {
                 .filter(p -> p.getFamilyMemberId() == null || p.getFamilyMemberId().isBlank())
                 .toList();
 
-        List<FamilyMember> members = familyMemberService.listForOwner(userId);
         XirrBundle xirr = resolveXirrBundle(userId, xirrBooks, primaryXirrBooks, members, casAsOf);
 
         List<FamilyMemberSummary> familySummaries = members.stream()
@@ -315,6 +333,14 @@ public class AccountsHubService {
     private static boolean personaMatches(String familyMemberId, boolean primaryOnly) {
         boolean isPrimary = familyMemberId == null || familyMemberId.isBlank();
         return primaryOnly ? isPrimary : !isPrimary;
+    }
+
+    /** Stamped family id with no live soft-family card (deleted member leftover). */
+    static boolean isOrphanFamilyTag(String familyMemberId, java.util.Set<String> activeFamilyIds) {
+        if (familyMemberId == null || familyMemberId.isBlank()) {
+            return false;
+        }
+        return activeFamilyIds == null || !activeFamilyIds.contains(familyMemberId);
     }
 
     private static Double round2(double v) {
@@ -717,7 +743,8 @@ public class AccountsHubService {
     private static AccountsPortfolioRow toPortfolioRow(PortfolioModelV1 p) {
         double stored = p.getTotalValue() != null ? p.getTotalValue() : 0.0;
         double lines = sumCurrent(p);
-        double current = stored > 0 ? stored : lines;
+        // Prefer live line marks over stale stored portfolio.totalValue.
+        double current = lines > 0 ? lines : stored;
         Double invested = p.getInvestmentAmount();
         if (invested == null) {
             invested = sumInvested(p);

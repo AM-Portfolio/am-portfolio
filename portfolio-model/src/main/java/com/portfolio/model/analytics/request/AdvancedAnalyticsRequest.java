@@ -51,6 +51,13 @@ public class AdvancedAnalyticsRequest extends TimeFrameRequest {
      */
     private String assetScope;
 
+    /** Owner for Redis/L1 calc isolation (All-portfolios uses shared portfolioId ALL). */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private transient String cacheOwnerUserId;
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private transient String cachePersona;
+
     public AdvancedAnalyticsRequest() {
         this.coreIdentifiers = new CoreIdentifiers();
         this.pagination = new PaginationRequest();

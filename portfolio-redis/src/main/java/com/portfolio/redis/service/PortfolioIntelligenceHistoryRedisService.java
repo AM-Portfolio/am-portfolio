@@ -92,6 +92,27 @@ public class PortfolioIntelligenceHistoryRedisService {
         }
     }
 
+    /**
+     * Evict L1 + L2 history for a portfolio id (or aggregate key).
+     * Phase 2.8 - Sprint 1 delete path.
+     */
+    public void evict(String portfolioId) {
+        if (portfolioId == null || portfolioId.isBlank()) {
+            return;
+        }
+        l1.remove(portfolioId);
+        if (!isRedisUsable()) {
+            return;
+        }
+        String key = buildKey(portfolioId);
+        try {
+            template.delete(key);
+            log.debug("Intel hist L2 evict key={}", key);
+        } catch (Exception e) {
+            log.warn("Intel hist L2 evict failed key={} — fail-open: {}", key, e.getMessage());
+        }
+    }
+
     private static boolean isUsable(CachedIntelligenceHistory c) {
         return c != null
                 && c.getHistoryPoints() >= MIN_POINTS

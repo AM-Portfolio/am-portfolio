@@ -23,9 +23,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.kafka.support.Acknowledgment;
+import com.portfolio.service.portfolio.PortfolioSummaryWarmService;
 
 import java.util.Optional;
 import java.util.UUID;
@@ -44,6 +46,7 @@ class PortfolioUpdateConsumerDeleteTest {
     @Mock private PortfolioEventPublisher portfolioEventPublisher;
     @Mock private PortfolioHoldingsRedisService holdingsRedisService;
     @Mock private PortfolioSummaryRedisService summaryRedisService;
+    @Mock private com.portfolio.redis.service.PortfolioHeatmapRedisService heatmapRedisService;
     @Mock private ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
     @Mock private PortfolioIntelligenceRedisService intelligenceRedisService;
     @Mock private PortfolioEquitySymbolNormalizer equitySymbolNormalizer;
@@ -57,6 +60,7 @@ class PortfolioUpdateConsumerDeleteTest {
     @Mock private NpsImportService npsImportService;
     @Mock private com.portfolio.service.family.FamilyMemberService familyMemberService;
     @Mock private PortfolioHoldingsService portfolioHoldingsService;
+    @Mock private ObjectProvider<PortfolioSummaryWarmService> summaryWarmService;
     @Mock private Acknowledgment acknowledgment;
 
     private final ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
@@ -75,6 +79,7 @@ class PortfolioUpdateConsumerDeleteTest {
                 portfolioEventPublisher,
                 holdingsRedisService,
                 summaryRedisService,
+                heatmapRedisService,
                 activeMarketSymbolPublisher,
                 intelligenceRedisService,
                 equitySymbolNormalizer,
@@ -86,7 +91,8 @@ class PortfolioUpdateConsumerDeleteTest {
                 casImportService,
                 npsImportService,
                 familyMemberService,
-                portfolioHoldingsService);
+                portfolioHoldingsService,
+                summaryWarmService);
         c.init();
         return c;
     }

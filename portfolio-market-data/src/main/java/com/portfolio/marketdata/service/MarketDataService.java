@@ -103,6 +103,13 @@ public class MarketDataService {
     private static final ThreadLocal<QuoteFreshness> ACTIVE_QUOTE_FRESHNESS =
             ThreadLocal.withInitial(() -> QuoteFreshness.NORMAL);
 
+    /**
+     * Symbols whose previousClose in this request came from Mongo {@code stock_prices_cache}
+     * and is distinct from last — do not let priorCloseCache overwrite them.
+     */
+    private static final ThreadLocal<java.util.Set<String>> MONGO_PREV_AUTHORITATIVE =
+            ThreadLocal.withInitial(java.util.HashSet::new);
+
     public MarketDataService(
             MarketDataApiClient marketDataApiClient,
             @org.springframework.lang.Nullable com.portfolio.redis.service.PortfolioMarketDataRedisService marketDataRedisService,
@@ -681,10 +688,12 @@ public class MarketDataService {
         }
         QuoteFreshness effective = freshness != null ? freshness : QuoteFreshness.NORMAL;
         ACTIVE_QUOTE_FRESHNESS.set(effective);
+        MONGO_PREV_AUTHORITATIVE.get().clear();
         try {
             return getMarketDataInternal(symbols, skipHistRepair, effective);
         } finally {
             ACTIVE_QUOTE_FRESHNESS.remove();
+            MONGO_PREV_AUTHORITATIVE.remove();
         }
     }
 
@@ -927,9 +936,11 @@ public class MarketDataService {
             // Collapsed last≈prev / missing prev: repair any session (cache-first; hist only on miss).
             repairCollapsedPreviousClose(result);
         }
-        // Vendor previousClose can be wrong-but-distinct (e.g. 2472 vs official 2460).
-        // Prefer authentic priorCloseCache when relative drift exceeds 15 bps — cash or closed.
-        reconcilePreviousCloseFromCache(result);
+        // Phase 4.2 Sprint 1: during cash hours keep Kafka/am-market previousClose.
+        // In-pod priorCloseCache was swapping baselines (TCS holdings % vs heatmap drift).
+        if (!cashOpen) {
+            reconcilePreviousCloseFromCache(result);
+        }
         if (!cashOpen && !skipHistRepair) {
             // After hours: also hist-repair wrong-but-distinct previousClose (not only collapsed).
             repairWrongDistinctPreviousClose(result);
@@ -963,7 +974,9 @@ public class MarketDataService {
                 boolean isStale = false;
                 if (tickTime != null) {
                     if (cashOpen) {
-                        isStale = tickTime.isBefore(LocalDateTime.now(IST).minusHours(6));
+                        // Align with Redis/L1 (~2m): 6h Mongo "fresh" froze TCS LTP/prev
+                        // and blocked am-market OHLC while Google had already moved.
+                        isStale = tickTime.isBefore(LocalDateTime.now(IST).minusMinutes(2));
                     } else {
                         LocalDate todayIst = LocalDate.now(IST);
                         LocalDateTime sessionCloseTime = todayIst.atTime(LocalTime.of(15, 30));
@@ -1009,6 +1022,9 @@ public class MarketDataService {
                                 .build())
                         .build();
                 result.put(doc.getSymbol(), md);
+                if (previousClose != null && isDistinctPrior(previousClose, usable)) {
+                    MONGO_PREV_AUTHORITATIVE.get().add(doc.getSymbol());
+                }
                 if (!sessionClose) {
                     localCache.put(doc.getSymbol(), md);
                 }
@@ -1030,6 +1046,7 @@ public class MarketDataService {
         }
         Map<String, MarketData> repairedForRedis = new HashMap<>();
         int fixed = 0;
+        java.util.Set<String> mongoAuthoritative = MONGO_PREV_AUTHORITATIVE.get();
         for (Map.Entry<String, MarketData> e : result.entrySet()) {
             MarketData md = e.getValue();
             if (md == null) {
@@ -1037,6 +1054,11 @@ public class MarketDataService {
             }
             Double prev = md.getPreviousClose();
             if (prev == null || prev <= 0) {
+                continue;
+            }
+            // Mongo-sourced distinct prior wins over poisoned in-pod priorCloseCache.
+            if (mongoAuthoritative != null && mongoAuthoritative.contains(e.getKey())
+                    && isDistinctPrior(prev, md.getLastPrice())) {
                 continue;
             }
             Double cached = priorCloseCache.getIfPresent(e.getKey());
@@ -1083,6 +1105,10 @@ public class MarketDataService {
             }
             if (!isDistinctPrior(prev, last)) {
                 continue; // collapsed path handled elsewhere
+            }
+            java.util.Set<String> mongoAuthoritative = MONGO_PREV_AUTHORITATIVE.get();
+            if (mongoAuthoritative != null && mongoAuthoritative.contains(e.getKey())) {
+                continue;
             }
             Double cached = priorCloseCache.getIfPresent(e.getKey());
             if (cached != null && cached > 0 && Math.abs(cached - prev) / prev >= 0.0015
@@ -1520,7 +1546,7 @@ public class MarketDataService {
         // Wait for any in-flight deduplicated requests to finish
         if (!waitFor.isEmpty()) {
             java.util.concurrent.CompletableFuture.allOf(waitFor.values().toArray(new java.util.concurrent.CompletableFuture[0]))
-                .orTimeout(90, java.util.concurrent.TimeUnit.SECONDS)
+                .orTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
                 .exceptionally(e -> null)
                 .join();
             for (Map.Entry<String, java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalData>> entry : waitFor.entrySet()) {
@@ -1547,25 +1573,28 @@ public class MarketDataService {
         com.portfolio.marketdata.model.HistoricalChartsResponse fetchedResp = new com.portfolio.marketdata.model.HistoricalChartsResponse();
         fetchedResp.setData(new java.util.HashMap<>());
 
-        if ("1D".equalsIgnoreCase(range) && stockPriceHistoryMongoService != null) {
-            buildIntradayFromMongo(toFetch, fetchedResp, cleanToRaw);
-        } else {
-            callExternalApiForRange(toFetch, range, fetchedResp, cleanToRaw);
-        }
-
-        // Add fetched data to finalResp and complete the futures for any waiting threads
-        for (String cleanSym : toFetch) {
-            String rawSym = cleanToRaw.get(cleanSym);
-            com.portfolio.marketdata.model.HistoricalData hd = null;
-            if (fetchedResp != null && fetchedResp.getData() != null) {
-                hd = fetchedResp.getData().get(rawSym);
-                if (hd != null) {
-                    finalResp.getData().put(rawSym, hd);
-                }
+        try {
+            if ("1D".equalsIgnoreCase(range) && stockPriceHistoryMongoService != null) {
+                buildIntradayFromMongo(toFetch, fetchedResp, cleanToRaw);
+            } else {
+                callExternalApiForRange(toFetch, range, fetchedResp, cleanToRaw);
             }
-            java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalData> fut = inFlightChartRequests.remove(cleanSym + ":" + range);
-            if (fut != null) {
-                fut.complete(hd);
+        } catch (Exception e) {
+            log.error("[HistoricalCharts data] Fetch failed for {} symbols range={}: {}", toFetch.size(), range, e.getMessage());
+        } finally {
+            for (String cleanSym : toFetch) {
+                String rawSym = cleanToRaw.get(cleanSym);
+                com.portfolio.marketdata.model.HistoricalData hd = null;
+                if (fetchedResp.getData() != null) {
+                    hd = fetchedResp.getData().get(rawSym);
+                    if (hd != null) {
+                        finalResp.getData().put(rawSym, hd);
+                    }
+                }
+                java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalData> fut = inFlightChartRequests.remove(cleanSym + ":" + range);
+                if (fut != null && !fut.isDone()) {
+                    fut.complete(hd);
+                }
             }
         }
 
@@ -1754,5 +1783,39 @@ public class MarketDataService {
             t = t.plusMinutes(1);
         }
         return com.portfolio.marketdata.model.HistoricalData.builder().tradingSymbol(symbol).interval("1min").dataPoints(points).dataPointCount(points.size()).build();
+    }
+
+    /**
+     * Refresh L1 local cache from live Kafka ticks or Redis.
+     * Called by Kafka consumer to sync L1 across all pods via Redis pub/sub.
+     * Phase 4.1b - Sprint 1
+     */
+    public void refreshLocalCache(Map<String, MarketData> liveQuotes) {
+        if (liveQuotes == null || liveQuotes.isEmpty()) {
+            return;
+        }
+        int refreshed = 0;
+        for (Map.Entry<String, MarketData> entry : liveQuotes.entrySet()) {
+            if (entry.getValue() != null && hasUsablePrice(entry.getValue())) {
+                localCache.put(entry.getKey(), entry.getValue());
+                refreshed++;
+            }
+        }
+        if (refreshed > 0) {
+            log.info("[L1Sync] Refreshed {} symbols from live tick", refreshed);
+        }
+    }
+
+    /**
+     * Evict symbols from L1 local cache.
+     * Called by Redis pub/sub invalidation listener for multi-pod consistency.
+     * Phase 4.1b - Sprint 1
+     */
+    public void evictLocalCache(java.util.Set<String> symbols) {
+        if (symbols == null || symbols.isEmpty()) {
+            return;
+        }
+        symbols.forEach(localCache::invalidate);
+        log.debug("[L1Sync] Evicted {} symbols from L1", symbols.size());
     }
 }

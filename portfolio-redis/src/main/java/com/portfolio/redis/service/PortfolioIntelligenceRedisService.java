@@ -24,14 +24,15 @@ public class PortfolioIntelligenceRedisService {
     @Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 
-    /** v2 busts Equity-only Class L2 after MF/NPS assetClass merge fix. */
-    @Value("${spring.data.redis.portfolio-intel.key-prefix:portfolio:intel:v2:}")
+    /** v4 busts lean-Unknown X-Ray sector slices after security-details wait parity with heatmap. */
+    @Value("${spring.data.redis.portfolio-intel.key-prefix:portfolio:intel:v4:}")
     private String keyPrefix;
 
-    @Value("${spring.data.redis.portfolio-intel.ttl:90}")
+    @Value("${spring.data.redis.portfolio-intel.ttl:300}")
     private int ttlSeconds;
 
-    private static final long L1_TTL_MS = 45_000L;
+    /** Keep L1 aligned with summary/intel Redis TTL so X-Ray does not rebuild mid-window. */
+    private static final long L1_TTL_MS = 300_000L;
 
     private final RedisTemplate<String, PortfolioIntelligenceResponse> portfolioIntelligenceRedisTemplate;
     private final ConcurrentHashMap<String, L1Entry> l1 = new ConcurrentHashMap<>();

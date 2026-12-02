@@ -61,6 +61,9 @@ class PortfolioControllerTest {
     private PortfolioHistoryScheduler portfolioHistoryScheduler;
 
     @MockBean
+    private com.portfolio.service.scheduler.PortfolioHistoryJobService portfolioHistoryJobService;
+
+    @MockBean
     private PortfolioSnapshotService portfolioSnapshotService;
 
     @MockBean

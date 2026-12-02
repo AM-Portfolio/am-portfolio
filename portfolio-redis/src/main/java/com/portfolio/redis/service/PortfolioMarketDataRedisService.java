@@ -36,15 +36,18 @@ private final RedisTemplate<String, MarketData> portfolioMarketDataRedisTemplate
         this.cashSessionClock = cashSessionClock;
     }
 
+    private final java.util.concurrent.atomic.AtomicLong lastPipelineErrorLogMs = new java.util.concurrent.atomic.AtomicLong(0L);
+
     /**
      * Cache a batch of market data with smart TTL based on IST market hours.
+     * Returns true when the pipeline succeeded, false when disabled/empty/failed.
      */
     @Observed(name = "redis.cache.market_data", contextualName = "cache-market-data-write")
-    public void cacheMarketData(Map<String, MarketData> data) {
-        if (!isRedisEnabled) return;
-        if (data == null || data.isEmpty()) return;
+    public boolean cacheMarketData(Map<String, MarketData> data) {
+        if (!isRedisEnabled) return false;
+        if (data == null || data.isEmpty()) return false;
         Duration ttl = computeSmartTtl();
-        
+
         try {
             portfolioMarketDataRedisTemplate.executePipelined((org.springframework.data.redis.connection.RedisConnection connection) -> {
                 data.forEach((symbol, marketData) -> {
@@ -60,9 +63,20 @@ private final RedisTemplate<String, MarketData> portfolioMarketDataRedisTemplate
                 });
                 return null;
             });
-            log.info("[MktDataCache] Pipelined cache of {} symbols with TTL={}", data.size(), ttl);
+            log.debug("[MktDataCache] Pipelined cache of {} symbols with TTL={}", data.size(), ttl);
+            return true;
         } catch (Exception e) {
-            log.warn("[MktDataCache] Failed to execute pipeline cache: {}", e.getMessage());
+            long now = System.currentTimeMillis();
+            long prev = lastPipelineErrorLogMs.get();
+            if (now - prev >= 30_000L && lastPipelineErrorLogMs.compareAndSet(prev, now)) {
+                Throwable root = e;
+                while (root.getCause() != null && root.getCause() != root) {
+                    root = root.getCause();
+                }
+                log.warn("[MktDataCache] Failed to execute pipeline cache (symbols={}): {} | rootCause={}",
+                        data.size(), e.getMessage(), root.getMessage());
+            }
+            return false;
         }
     }
 

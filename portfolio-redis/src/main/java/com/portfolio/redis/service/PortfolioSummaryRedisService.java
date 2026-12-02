@@ -85,16 +85,16 @@ private final RedisTemplate<String, PortfolioSummaryV1> portfolioSummaryRedisTem
             if (summary != null) {
                 log.debug("Found portfolio summary in cache - User: {}, Key: {}", userId, key);
                 
-                // Check if the summary is still fresh (within the interval duration)
-                if (interval != null && interval.getDuration() != null) {
-                    Instant cutoff = Instant.now().minus(interval.getDuration());
-                    
-                    if (summary.getLastUpdated().toInstant(ZoneOffset.UTC).isAfter(cutoff)) {
-                        log.debug("Found fresh portfolio summary in cache - User: {}, Key: {}, LastUpdated: {}", 
+                // Summary cache freshness follows the configured calc TTL, not the chart interval.
+                if (portfolioSummaryTtl != null && portfolioSummaryTtl > 0 && summary.getLastUpdated() != null) {
+                    Instant cutoff = Instant.now().minusSeconds(portfolioSummaryTtl.longValue());
+
+                    if (summary.getLastUpdated().atZone(java.time.ZoneId.systemDefault()).toInstant().isAfter(cutoff)) {
+                        log.debug("Found fresh portfolio summary in cache - User: {}, Key: {}, LastUpdated: {}",
                             userId, key, summary.getLastUpdated());
                         return Optional.of(summary);
                     } else {
-                        log.debug("Found stale portfolio summary in cache - User: {}, Key: {}, LastUpdated: {}, deleting", 
+                        log.debug("Found stale portfolio summary in cache - User: {}, Key: {}, LastUpdated: {}, deleting",
                             userId, key, summary.getLastUpdated());
                         portfolioSummaryRedisTemplate.delete(key);
                     }
@@ -125,16 +125,18 @@ private final RedisTemplate<String, PortfolioSummaryV1> portfolioSummaryRedisTem
     public void evictPortfolioSummary(String userId, String portfolioId) {
         if (!isRedisEnabled) return;
         try {
-            // Need to clear all intervals for this portfolio
             for (TimeInterval interval : TimeInterval.values()) {
                 String key = buildKey(userId, interval, portfolioId);
                 portfolioSummaryRedisTemplate.delete(key);
                 log.debug("Evicted portfolio summary cache for key: {}", key);
-                
-                // Also clear the "all" portfolios cache since it includes this one
+
                 String allKey = buildKey(userId, interval, null);
                 portfolioSummaryRedisTemplate.delete(allKey);
                 log.debug("Evicted 'all' portfolio summary cache for key: {}", allKey);
+
+                // Persona aggregates (parity with holdings evict)
+                String allYou = buildKey(userId, interval, "all:you");
+                portfolioSummaryRedisTemplate.delete(allYou);
             }
         } catch (Exception e) {
             log.error("Error evicting portfolio summary cache for user {} portfolio {}: {}", userId, portfolioId, e.getMessage());

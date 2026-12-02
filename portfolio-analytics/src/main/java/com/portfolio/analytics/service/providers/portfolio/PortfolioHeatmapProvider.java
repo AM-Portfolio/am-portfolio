@@ -60,7 +60,8 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
         // Live/1D: never serve Redis mosaic (cash or closed) — stale after-close tiles freeze wrong day%.
         boolean skipHeatmapCacheRead = shouldApplyTodayChangeOverride(request);
         if (heatmapRedisService != null && !skipHeatmapCacheRead) {
-            Optional<Heatmap> cached = heatmapRedisService.getCachedHeatmap(portfolioId, request);
+            Optional<Heatmap> cached = heatmapRedisService.getCachedHeatmap(
+                    portfolioId, request, request.getCacheOwnerUserId(), request.getCachePersona());
             if (cached.isPresent()) {
                 return cached.get();
             }
@@ -230,7 +231,9 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
                         && !skipHeatmapCacheRead
                         && heatmap.getSectors() != null
                         && !heatmap.getSectors().isEmpty()) {
-                    heatmapRedisService.cacheHeatmap(heatmap, portfolioId, request);
+                    heatmapRedisService.cacheHeatmap(
+                            heatmap, portfolioId, request,
+                            request.getCacheOwnerUserId(), request.getCachePersona());
                 }
                 
                 return heatmap;

@@ -64,6 +64,9 @@ class PortfolioAnalyticsControllerTest {
     private PortfolioIntelligenceService portfolioIntelligenceService;
 
     @MockBean
+    private com.portfolio.analytics.service.HeatmapLookthroughService heatmapLookthroughService;
+
+    @MockBean
     private com.portfolio.analytics.intelligence.AggregatePortfolioLoader aggregatePortfolioLoader;
 
     @MockBean
