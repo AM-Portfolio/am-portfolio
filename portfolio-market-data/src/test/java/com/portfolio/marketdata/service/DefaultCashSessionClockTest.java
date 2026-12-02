@@ -70,6 +70,58 @@ class DefaultCashSessionClockTest {
         assertTrue(session.getDayOfWeek().getValue() < 6);
     }
 
+    private static final java.time.ZoneId IST = java.time.ZoneId.of("Asia/Kolkata");
+
+    private void stubTimings(LocalDate... holidays) {
+        java.util.Set<LocalDate> closed = java.util.Set.of(holidays);
+        when(calendarClient.getTimings(eq("NSE"), any(LocalDate.class))).thenAnswer(inv -> {
+            LocalDate d = inv.getArgument(1);
+            boolean open = d.getDayOfWeek().getValue() < 6 && !closed.contains(d);
+            return Mono.just(MarketSessionTiming.builder().date(d).open(open).build());
+        });
+    }
+
+    private static java.time.ZonedDateTime ist(int month, int day, int hour, int minute) {
+        return LocalDate.of(2026, month, day).atTime(hour, minute).atZone(IST);
+    }
+
+    @Test
+    void priorSessionDateAt_afterCloseSameDay_isPreviousTradingDay() {
+        stubTimings();
+        assertEquals(LocalDate.of(2026, 12, 1), clock.priorSessionDateAt(ist(12, 2, 18, 42)));
+    }
+
+    @Test
+    void priorSessionDateAt_beforeOpen_belongsToPreviousSession() {
+        stubTimings();
+        assertEquals(LocalDate.of(2026, 11, 30), clock.priorSessionDateAt(ist(12, 2, 8, 0)));
+    }
+
+    @Test
+    void priorSessionDateAt_mondayLive_skipsWeekend() {
+        stubTimings();
+        assertEquals(LocalDate.of(2026, 11, 27), clock.priorSessionDateAt(ist(11, 30, 10, 0)));
+    }
+
+    @Test
+    void priorSessionDateAt_skipsExchangeHoliday() {
+        stubTimings(LocalDate.of(2026, 11, 27));
+        assertEquals(LocalDate.of(2026, 11, 26), clock.priorSessionDateAt(ist(11, 30, 10, 0)));
+    }
+
+    @Test
+    void priorSessionDateAt_saturday_priorIsThursday() {
+        stubTimings();
+        assertEquals(LocalDate.of(2026, 11, 26), clock.priorSessionDateAt(ist(11, 28, 12, 0)));
+    }
+
+    @Test
+    void priorSessionDateAt_utcInstantIsConvertedToIst() {
+        stubTimings();
+        java.time.ZonedDateTime utcLate = java.time.ZonedDateTime.of(2026, 12, 2, 20, 0, 0, 0, java.time.ZoneOffset.UTC);
+        assertEquals(LocalDate.of(2026, 12, 1), clock.priorSessionDateAt(utcLate));
+    }
+
     @Test
     void calendarError_failClosed() {
         when(calendarClient.getStatus(anyString())).thenReturn(Mono.error(new RuntimeException("timeout")));

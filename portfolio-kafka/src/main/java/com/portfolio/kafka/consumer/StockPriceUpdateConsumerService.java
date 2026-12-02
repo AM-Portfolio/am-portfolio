@@ -48,6 +48,48 @@ public class StockPriceUpdateConsumerService {
 
     private volatile java.util.Set<String> auditSymbols;
 
+    private static final long PRIOR_SESSION_TTL_MS = 10 * 60 * 1000L;
+    private static final int PRIOR_SESSION_CACHE_MAX = 64;
+    private static final int REJECT_SAMPLE_LIMIT = 3;
+
+    private record CachedPrior(java.time.LocalDate date, long expiresAtMs) {}
+
+    private final java.util.concurrent.ConcurrentHashMap<String, CachedPrior> priorSessionCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private java.time.LocalDate expectedPriorSession(ZonedDateTime quoteTimeIst) {
+        String key = quoteTimeIst.toLocalDate() + (PreviousCloseSession.sessionStarted(quoteTimeIst) ? "/live" : "/pre");
+        long now = System.currentTimeMillis();
+        CachedPrior cached = priorSessionCache.get(key);
+        if (cached != null && cached.expiresAtMs() > now) {
+            return cached.date();
+        }
+        com.portfolio.redis.session.CashSessionClock clock =
+                cashSessionClock != null ? cashSessionClock.getIfAvailable() : null;
+        java.time.LocalDate prior;
+        try {
+            prior = clock != null
+                    ? clock.priorSessionDateAt(quoteTimeIst)
+                    : PreviousCloseSession.weekdayPriorSession(quoteTimeIst);
+        } catch (Exception e) {
+            log.warn("[PrevClose] calendar prior-session lookup failed, using weekday fallback: {}", e.getMessage());
+            prior = PreviousCloseSession.weekdayPriorSession(quoteTimeIst);
+        }
+        if (priorSessionCache.size() >= PRIOR_SESSION_CACHE_MAX) {
+            priorSessionCache.clear();
+        }
+        priorSessionCache.put(key, new CachedPrior(prior, now + PRIOR_SESSION_TTL_MS));
+        return prior;
+    }
+
+    private PreviousCloseSession.Verdict previousCloseVerdict(
+            StockPriceUpdateEvent.StockPriceData sd, ZonedDateTime quoteTimeIst) {
+        if (sd.getPreviousClose() == null || sd.getPreviousCloseDate() == null) {
+            return PreviousCloseSession.Verdict.UNVERIFIED;
+        }
+        return PreviousCloseSession.check(sd.getPreviousCloseDate(), expectedPriorSession(quoteTimeIst));
+    }
+
     private boolean isAudited(String symbol) {
         java.util.Set<String> cached = auditSymbols;
         if (cached == null) {
@@ -104,7 +146,12 @@ public class StockPriceUpdateConsumerService {
             Map<String, StockPriceDocument> latestBySymbol = new java.util.LinkedHashMap<>();
             long nowMs = System.currentTimeMillis();
             LocalDateTime nowDt = LocalDateTime.now();
+            ZonedDateTime nowIst = ZonedDateTime.now(PreviousCloseSession.IST);
             int parseErrors = 0;
+            int prevVerified = 0;
+            int prevUnverified = 0;
+            List<String> rejectedSamples = new java.util.ArrayList<>();
+            int prevRejected = 0;
 
             for (String message : messages) {
                 if (message == null || message.isBlank()) {
@@ -124,19 +171,40 @@ public class StockPriceUpdateConsumerService {
                         if (sym == null || sym.isBlank()) {
                             continue;
                         }
+                        ZonedDateTime quoteTime =
+                                PreviousCloseSession.quoteTimeIst(sd.getTime(), event.getTimestamp(), nowIst);
+                        PreviousCloseSession.Verdict verdict = previousCloseVerdict(sd, quoteTime);
                         if (isAudited(sym)) {
-                            log.info("[PriceAudit] symbol={} lastPrice={} previousClose={} change={} changePercent={}",
-                                    sym, sd.getLastPrice(), sd.getPreviousClose(), sd.getChange(), sd.getChangePercent());
+                            log.info("[PriceAudit] symbol={} lastPrice={} previousClose={} previousCloseDate={} "
+                                            + "quoteTimeIst={} verdict={} change={} changePercent={}",
+                                    sym, sd.getLastPrice(), sd.getPreviousClose(), sd.getPreviousCloseDate(),
+                                    quoteTime, verdict, sd.getChange(), sd.getChangePercent());
                         }
+                        boolean usePrev = verdict != PreviousCloseSession.Verdict.REJECTED;
+                        switch (verdict) {
+                            case VERIFIED -> prevVerified++;
+                            case UNVERIFIED -> prevUnverified++;
+                            case REJECTED -> {
+                                prevRejected++;
+                                if (rejectedSamples.size() < REJECT_SAMPLE_LIMIT) {
+                                    rejectedSamples.add(sym + "(prevCloseDate=" + sd.getPreviousCloseDate()
+                                            + ",expected=" + expectedPriorSession(quoteTime) + ")");
+                                }
+                            }
+                        }
+                        java.time.LocalDate prevDate = verdict == PreviousCloseSession.Verdict.VERIFIED
+                                ? PreviousCloseSession.parseSessionDate(sd.getPreviousCloseDate())
+                                : null;
                         StockPriceDocument doc = StockPriceDocument.builder()
                                 .symbol(sym)
                                 .lastPrice(sd.getLastPrice())
-                                .previousClose(sd.getPreviousClose())
+                                .previousClose(usePrev ? sd.getPreviousClose() : null)
+                                .previousCloseDate(prevDate != null ? prevDate.toString() : null)
                                 .openPrice(sd.getOpen())
                                 .highPrice(sd.getDayHigh())
                                 .lowPrice(sd.getDayLow())
-                                .change(sd.getChange())
-                                .changePercent(sd.getChangePercent())
+                                .change(usePrev ? sd.getChange() : null)
+                                .changePercent(usePrev ? sd.getChangePercent() : null)
                                 .exchange(sd.getExchange())
                                 .timestamp(nowMs)
                                 .updatedAt(nowDt)
@@ -164,8 +232,14 @@ public class StockPriceUpdateConsumerService {
                         }
                     }, historyWriterExecutor);
                 }
-                log.info("[LivePrice] Batch processed msgs={} uniqueSymbols={} redisOk={} parseErrors={}",
-                        messages.size(), docs.size(), redisOk, parseErrors);
+                if (prevRejected > 0) {
+                    log.warn("[PrevClose] rejected previousClose (date mismatch) count={} samples={}",
+                            prevRejected, rejectedSamples);
+                }
+                log.info("[LivePrice] Batch processed msgs={} uniqueSymbols={} redisOk={} parseErrors={} "
+                                + "prevVerified={} prevUnverified={} prevRejected={}",
+                        messages.size(), docs.size(), redisOk, parseErrors,
+                        prevVerified, prevUnverified, prevRejected);
             }
 
             if (acknowledgment != null) {

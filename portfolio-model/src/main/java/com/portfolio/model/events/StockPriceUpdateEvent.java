@@ -50,6 +50,16 @@ public class StockPriceUpdateEvent {
 
         private String exchange;
 
+        /** Trade time of the quote, epoch seconds (UTC based). */
+        private Double time;
+
+        /**
+         * Trading date (IST) of the session whose close is {@link #previousClose}. Accepts an ISO date,
+         * ISO date-time, ISO instant, [y,m,d] array or epoch; parsed in PreviousCloseSession.
+         */
+        @JsonAlias({"previousCloseDate", "prevCloseDate"})
+        private Object previousCloseDate;
+
         @com.fasterxml.jackson.annotation.JsonProperty("ohlcv")
         private void unpackNested(java.util.Map<String, Object> ohlcv) {
             if (ohlcv != null) {
