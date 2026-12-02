@@ -1546,7 +1546,7 @@ public class MarketDataService {
         // Wait for any in-flight deduplicated requests to finish
         if (!waitFor.isEmpty()) {
             java.util.concurrent.CompletableFuture.allOf(waitFor.values().toArray(new java.util.concurrent.CompletableFuture[0]))
-                .orTimeout(90, java.util.concurrent.TimeUnit.SECONDS)
+                .orTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
                 .exceptionally(e -> null)
                 .join();
             for (Map.Entry<String, java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalData>> entry : waitFor.entrySet()) {
@@ -1573,25 +1573,28 @@ public class MarketDataService {
         com.portfolio.marketdata.model.HistoricalChartsResponse fetchedResp = new com.portfolio.marketdata.model.HistoricalChartsResponse();
         fetchedResp.setData(new java.util.HashMap<>());
 
-        if ("1D".equalsIgnoreCase(range) && stockPriceHistoryMongoService != null) {
-            buildIntradayFromMongo(toFetch, fetchedResp, cleanToRaw);
-        } else {
-            callExternalApiForRange(toFetch, range, fetchedResp, cleanToRaw);
-        }
-
-        // Add fetched data to finalResp and complete the futures for any waiting threads
-        for (String cleanSym : toFetch) {
-            String rawSym = cleanToRaw.get(cleanSym);
-            com.portfolio.marketdata.model.HistoricalData hd = null;
-            if (fetchedResp != null && fetchedResp.getData() != null) {
-                hd = fetchedResp.getData().get(rawSym);
-                if (hd != null) {
-                    finalResp.getData().put(rawSym, hd);
-                }
+        try {
+            if ("1D".equalsIgnoreCase(range) && stockPriceHistoryMongoService != null) {
+                buildIntradayFromMongo(toFetch, fetchedResp, cleanToRaw);
+            } else {
+                callExternalApiForRange(toFetch, range, fetchedResp, cleanToRaw);
             }
-            java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalData> fut = inFlightChartRequests.remove(cleanSym + ":" + range);
-            if (fut != null) {
-                fut.complete(hd);
+        } catch (Exception e) {
+            log.error("[HistoricalCharts data] Fetch failed for {} symbols range={}: {}", toFetch.size(), range, e.getMessage());
+        } finally {
+            for (String cleanSym : toFetch) {
+                String rawSym = cleanToRaw.get(cleanSym);
+                com.portfolio.marketdata.model.HistoricalData hd = null;
+                if (fetchedResp.getData() != null) {
+                    hd = fetchedResp.getData().get(rawSym);
+                    if (hd != null) {
+                        finalResp.getData().put(rawSym, hd);
+                    }
+                }
+                java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalData> fut = inFlightChartRequests.remove(cleanSym + ":" + range);
+                if (fut != null && !fut.isDone()) {
+                    fut.complete(hd);
+                }
             }
         }
 

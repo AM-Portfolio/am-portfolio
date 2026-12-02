@@ -86,15 +86,15 @@ private final RedisTemplate<String, PortfolioSummaryV1> portfolioSummaryRedisTem
                 log.debug("Found portfolio summary in cache - User: {}, Key: {}", userId, key);
                 
                 // Summary cache freshness follows the configured calc TTL, not the chart interval.
-                if (portfolioSummaryTtl != null && portfolioSummaryTtl > 0) {
+                if (portfolioSummaryTtl != null && portfolioSummaryTtl > 0 && summary.getLastUpdated() != null) {
                     Instant cutoff = Instant.now().minusSeconds(portfolioSummaryTtl.longValue());
-                    
-                    if (summary.getLastUpdated().toInstant(ZoneOffset.UTC).isAfter(cutoff)) {
-                        log.debug("Found fresh portfolio summary in cache - User: {}, Key: {}, LastUpdated: {}", 
+
+                    if (summary.getLastUpdated().atZone(java.time.ZoneId.systemDefault()).toInstant().isAfter(cutoff)) {
+                        log.debug("Found fresh portfolio summary in cache - User: {}, Key: {}, LastUpdated: {}",
                             userId, key, summary.getLastUpdated());
                         return Optional.of(summary);
                     } else {
-                        log.debug("Found stale portfolio summary in cache - User: {}, Key: {}, LastUpdated: {}, deleting", 
+                        log.debug("Found stale portfolio summary in cache - User: {}, Key: {}, LastUpdated: {}, deleting",
                             userId, key, summary.getLastUpdated());
                         portfolioSummaryRedisTemplate.delete(key);
                     }

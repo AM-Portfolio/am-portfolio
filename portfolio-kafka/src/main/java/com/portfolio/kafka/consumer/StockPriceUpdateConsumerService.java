@@ -70,58 +70,66 @@ public class StockPriceUpdateConsumerService {
                 ZonedDateTime.now(ZoneId.of("Asia/Kolkata")));
     }
 
-    @KafkaListener(topics = "${app.kafka.stock.topic:${app.kafka.stock.consumer.topic:am-stock-price-update}}", 
+    @KafkaListener(topics = "${app.kafka.stock.topic:${app.kafka.stock.consumer.topic:am-stock-price-update}}",
                   groupId = "${app.kafka.stock.consumer.id:am-stock-group.v2}",
-                  containerFactory = "kafkaListenerContainerFactory")
-    public void consume(String message, Acknowledgment acknowledgment) {
-        try {
-            log.info("Received stock price update message: {}", message);
-            
-            StockPriceUpdateEvent event = objectMapper.readValue(message, StockPriceUpdateEvent.class);
-            log.info("Converted to stock price event: {}", event);
-            
-            processStockPriceUpdate(event);
-            
+                  containerFactory = "stockPriceBatchKafkaListenerContainerFactory")
+    public void consumeBatch(List<String> messages, Acknowledgment acknowledgment) {
+        if (messages == null || messages.isEmpty()) {
             if (acknowledgment != null) {
                 acknowledgment.acknowledge();
             }
-            log.info("Stock price update processed and acknowledged successfully");
-        } catch (Exception e) {
-            log.error("Failed to process stock price update message: {}. Error: {}", message, e.getMessage(), e);
-            if (acknowledgment != null) {
-                acknowledgment.nack(java.time.Duration.ofSeconds(5));
-                log.info("Message nacked and will be retried");
-            }
+            return;
         }
-    }
+        try {
+            Map<String, StockPriceDocument> latestBySymbol = new java.util.LinkedHashMap<>();
+            long nowMs = System.currentTimeMillis();
+            LocalDateTime nowDt = LocalDateTime.now();
+            int parseErrors = 0;
 
-    private void processStockPriceUpdate(StockPriceUpdateEvent event) {
-        if (event != null && event.getData() != null && !event.getData().isEmpty()) {
-            List<StockPriceDocument> docs = new java.util.ArrayList<>();
-            for (StockPriceUpdateEvent.StockPriceData sd : event.getData()) {
-                if (sd != null && sd.getSymbol() != null) {
-                    StockPriceDocument doc = StockPriceDocument.builder()
-                        .symbol(cleanSymbol(sd.getSymbol()))
-                        .lastPrice(sd.getLastPrice())
-                        .previousClose(sd.getPreviousClose())
-                        .openPrice(sd.getOpen())
-                        .highPrice(sd.getDayHigh())
-                        .lowPrice(sd.getDayLow())
-                        .change(sd.getChange())
-                        .changePercent(sd.getChangePercent())
-                        .exchange(sd.getExchange())
-                        .timestamp(System.currentTimeMillis())
-                        .updatedAt(LocalDateTime.now())
-                        .build();
-                    docs.add(doc);
+            for (String message : messages) {
+                if (message == null || message.isBlank()) {
+                    continue;
+                }
+                log.debug("Received stock price update message: {}", message);
+                try {
+                    StockPriceUpdateEvent event = objectMapper.readValue(message, StockPriceUpdateEvent.class);
+                    if (event == null || event.getData() == null || event.getData().isEmpty()) {
+                        continue;
+                    }
+                    for (StockPriceUpdateEvent.StockPriceData sd : event.getData()) {
+                        if (sd == null || sd.getSymbol() == null) {
+                            continue;
+                        }
+                        String sym = cleanSymbol(sd.getSymbol());
+                        if (sym == null || sym.isBlank()) {
+                            continue;
+                        }
+                        StockPriceDocument doc = StockPriceDocument.builder()
+                                .symbol(sym)
+                                .lastPrice(sd.getLastPrice())
+                                .previousClose(sd.getPreviousClose())
+                                .openPrice(sd.getOpen())
+                                .highPrice(sd.getDayHigh())
+                                .lowPrice(sd.getDayLow())
+                                .change(sd.getChange())
+                                .changePercent(sd.getChangePercent())
+                                .exchange(sd.getExchange())
+                                .timestamp(nowMs)
+                                .updatedAt(nowDt)
+                                .build();
+                        latestBySymbol.put(sym, doc);
+                    }
+                } catch (Exception parseEx) {
+                    parseErrors++;
+                    log.warn("Skipping malformed stock price message: {}", parseEx.getMessage());
                 }
             }
-            if (!docs.isEmpty()) {
-                stockPriceMongoService.saveAll(docs);
-                // Warm quote L1 so Overview/Heatmap see ticks without waiting for API fetch.
-                cacheTicksInRedis(docs);
 
-                // HISTORY WRITE — fire-and-forget, market hours only, never blocks consumer
+            if (!latestBySymbol.isEmpty()) {
+                List<StockPriceDocument> docs = new java.util.ArrayList<>(latestBySymbol.values());
+                stockPriceMongoService.saveAll(docs);
+                boolean redisOk = cacheTicksInRedis(docs);
+
                 if (isMarketHours()) {
                     final List<StockPriceDocument> snapshot = List.copyOf(docs);
                     CompletableFuture.runAsync(() -> {
@@ -132,15 +140,26 @@ public class StockPriceUpdateConsumerService {
                         }
                     }, historyWriterExecutor);
                 }
+                log.info("[LivePrice] Batch processed msgs={} uniqueSymbols={} redisOk={} parseErrors={}",
+                        messages.size(), docs.size(), redisOk, parseErrors);
+            }
+
+            if (acknowledgment != null) {
+                acknowledgment.acknowledge();
+            }
+        } catch (Exception e) {
+            log.error("Failed to process stock price batch (size={}): {}", messages.size(), e.getMessage(), e);
+            if (acknowledgment != null) {
+                acknowledgment.nack(0, java.time.Duration.ofSeconds(5));
             }
         }
     }
 
-    private void cacheTicksInRedis(List<StockPriceDocument> docs) {
+    private boolean cacheTicksInRedis(List<StockPriceDocument> docs) {
         PortfolioMarketDataRedisService redis =
                 marketDataRedis != null ? marketDataRedis.getIfAvailable() : null;
-        if (redis == null || docs == null || docs.isEmpty()) {
-            return;
+        if (docs == null || docs.isEmpty()) {
+            return false;
         }
         Instant now = Instant.now();
         Map<String, MarketData> batch = new HashMap<>();
@@ -158,24 +177,25 @@ public class StockPriceUpdateConsumerService {
             md.setTimestamp(now);
             batch.put(doc.getSymbol(), md);
         }
-        if (!batch.isEmpty()) {
+        if (batch.isEmpty()) {
+            return false;
+        }
+        boolean redisOk = false;
+        if (redis != null) {
             try {
-                redis.cacheMarketData(batch);
-                log.info("[LivePrice] Cached {} quotes to Redis", batch.size());
-                
-                // Phase 4.1 Sprint 1: Refresh L1 cache on this pod for immediate holdings freshness
-                if (isMarketHours()) {
-                    com.portfolio.marketdata.service.MarketDataService mdService =
-                            marketDataService != null ? marketDataService.getIfAvailable() : null;
-                    if (mdService != null) {
-                        mdService.refreshLocalCache(batch);
-                        log.info("[L1Sync] Triggered L1 refresh for {} symbols", batch.size());
-                    }
-                }
+                redisOk = redis.cacheMarketData(batch);
             } catch (Exception e) {
                 log.warn("[LivePrice] Redis quote warm failed: {}", e.getMessage());
             }
         }
+        // Always refresh in-pod L1 cache so holdings/overview see fresh ticks even if Redis is degraded
+        com.portfolio.marketdata.service.MarketDataService mdService =
+                marketDataService != null ? marketDataService.getIfAvailable() : null;
+        if (mdService != null) {
+            mdService.refreshLocalCache(batch);
+            log.debug("[L1Sync] Refreshed L1 cache for {} symbols", batch.size());
+        }
+        return redisOk;
     }
 
     String cleanSymbol(String symbol) {

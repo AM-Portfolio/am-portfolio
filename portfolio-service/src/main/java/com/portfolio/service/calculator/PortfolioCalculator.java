@@ -191,10 +191,13 @@ public class PortfolioCalculator {
             }
         }
         final Map<String, com.portfolio.marketdata.model.BatchSearchResponse.SecurityMatch> finalMarketCapMap = finalMarketCapMapTemp;
+        final Map<String, StockPriceDocument> batchMongoPrices = loadBatchMongoPrices(equityHoldings);
+        final Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors = loadBatchSectors(equityHoldings);
 
         return equityHoldings.stream()
                 .map(holding -> enrichHolding(
-                        holding, finalApiDataForEnrich, finalMarketCapMap, cachedMarketCap, finalMfMarks))
+                        holding, finalApiDataForEnrich, finalMarketCapMap, cachedMarketCap, finalMfMarks,
+                        batchMongoPrices, batchSectors))
                 .map(this::applySchemeMfDisplayLabels)
                 .collect(Collectors.toList());
     }
@@ -230,10 +233,72 @@ public class PortfolioCalculator {
         }
         final Map<String, MarketData> finalApiData = (apiData == null) ? Map.of() : apiData;
         final Map<String, MutualFundNavMark> finalMfMarks = mfMarks != null ? mfMarks : Map.of();
+        final Map<String, StockPriceDocument> batchMongoPrices = loadBatchMongoPrices(equityHoldings);
+        final Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors = loadBatchSectors(equityHoldings);
         return equityHoldings.stream()
-                .map(holding -> enrichHolding(holding, finalApiData, Map.of(), Map.of(), finalMfMarks))
+                .map(holding -> enrichHolding(
+                        holding, finalApiData, Map.of(), Map.of(), finalMfMarks,
+                        batchMongoPrices, batchSectors))
                 .map(this::applySchemeMfDisplayLabels)
                 .collect(Collectors.toList());
+    }
+
+    private Map<String, StockPriceDocument> loadBatchMongoPrices(List<EquityHoldings> equityHoldings) {
+        if (stockPriceMongoService == null || equityHoldings == null || equityHoldings.isEmpty()) {
+            return Map.of();
+        }
+        java.util.LinkedHashSet<String> lookup = new java.util.LinkedHashSet<>();
+        for (EquityHoldings h : equityHoldings) {
+            if (h == null || h.getSymbol() == null || h.getSymbol().isBlank()) {
+                continue;
+            }
+            boolean schemeMf = HoldingInstrumentClassifier.quarantineEquityLtp(
+                    h.getAssetClass(), h.getSymbol(), h.getIsin(), h.getName())
+                    || HoldingInstrumentClassifier.isSchemeMfIsin(h.getIsin())
+                    || HoldingInstrumentClassifier.isSchemeMfIsin(h.getSymbol());
+            if (schemeMf) {
+                continue;
+            }
+            lookup.add(h.getSymbol());
+            String cleaned = cleanSymbol(h.getSymbol());
+            if (cleaned != null && !cleaned.isBlank()) {
+                lookup.add(cleaned);
+            }
+        }
+        if (lookup.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            Map<String, StockPriceDocument> docs = stockPriceMongoService.getPrices(new ArrayList<>(lookup));
+            return docs != null ? docs : Map.of();
+        } catch (Exception e) {
+            log.debug("[Holdings] Batch Mongo price lookup failed: {}", e.getMessage());
+            return Map.of();
+        }
+    }
+
+    private Map<String, PortfolioSectorRedisService.SectorMeta> loadBatchSectors(List<EquityHoldings> equityHoldings) {
+        if (portfolioSectorRedisService == null || equityHoldings == null || equityHoldings.isEmpty()) {
+            return Map.of();
+        }
+        java.util.LinkedHashSet<String> missing = new java.util.LinkedHashSet<>();
+        for (EquityHoldings h : equityHoldings) {
+            if (h != null && h.getSymbol() != null && !h.getSymbol().isBlank()
+                    && HoldingInstrumentClassifier.isMissingSector(h.getSector())) {
+                missing.add(h.getSymbol());
+            }
+        }
+        if (missing.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            Map<String, PortfolioSectorRedisService.SectorMeta> hits =
+                    portfolioSectorRedisService.getBySymbols(new ArrayList<>(missing));
+            return hits != null ? hits : Map.of();
+        } catch (Exception e) {
+            log.debug("[Holdings] Batch sector redis read failed: {}", e.getMessage());
+            return Map.of();
+        }
     }
 
     private Map<String, MarketData> loadSessionQuotes(List<String> symbols) {
@@ -347,48 +412,44 @@ public class PortfolioCalculator {
         return holding;
     }
 
-    private EquityHoldings enrichHolding(EquityHoldings holding, 
+    private EquityHoldings enrichHolding(EquityHoldings holding,
             Map<String, MarketData> marketDataMap,
             Map<String, com.portfolio.marketdata.model.BatchSearchResponse.SecurityMatch> marketCapMap,
             Map<String, MarketCapDocument> cachedMarketCap,
-            Map<String, MutualFundNavMark> mfMarks) {
-            
+            Map<String, MutualFundNavMark> mfMarks,
+            Map<String, StockPriceDocument> batchMongoPrices,
+            Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors) {
+
         String symbol = holding.getSymbol();
         if (symbol == null)
             return holding;
 
-        // Shared Redis sector (symbol-scoped) before Mongo/API market-cap
-        if (portfolioSectorRedisService != null
+        // Shared Redis sector (pre-fetched in batch) before Mongo/API market-cap
+        if (batchSectors != null && !batchSectors.isEmpty()
                 && HoldingInstrumentClassifier.isMissingSector(holding.getSector())) {
-            try {
-                Map<String, PortfolioSectorRedisService.SectorMeta> sectorHit =
-                        portfolioSectorRedisService.getBySymbols(List.of(symbol));
-                PortfolioSectorRedisService.SectorMeta meta = sectorHit.get(symbol);
-                if (meta == null) {
-                    meta = sectorHit.get(symbol.toUpperCase(Locale.ROOT));
+            PortfolioSectorRedisService.SectorMeta meta = batchSectors.get(symbol);
+            if (meta == null) {
+                meta = batchSectors.get(symbol.toUpperCase(Locale.ROOT));
+            }
+            if (meta != null) {
+                if (!HoldingInstrumentClassifier.isMissingSector(meta.sector())) {
+                    holding.setSector(meta.sector());
                 }
-                if (meta != null) {
-                    if (!HoldingInstrumentClassifier.isMissingSector(meta.sector())) {
-                        holding.setSector(meta.sector());
-                    }
-                    if (!HoldingInstrumentClassifier.isMissingSector(meta.industry())) {
-                        holding.setIndustry(meta.industry());
-                    }
-                    if (meta.marketCapType() != null) {
-                        holding.setMarketCapCategory(meta.marketCapType());
-                        if (holding.getMarketCap() == null) {
-                            holding.setMarketCap(meta.marketCapType());
-                        }
-                    }
-                    if (meta.marketCapValue() != null) {
-                        holding.setMarketCapValue(meta.marketCapValue());
-                    }
-                    if (meta.companyName() != null && (holding.getName() == null || holding.getName().isBlank())) {
-                        holding.setName(meta.companyName());
+                if (!HoldingInstrumentClassifier.isMissingSector(meta.industry())) {
+                    holding.setIndustry(meta.industry());
+                }
+                if (meta.marketCapType() != null) {
+                    holding.setMarketCapCategory(meta.marketCapType());
+                    if (holding.getMarketCap() == null) {
+                        holding.setMarketCap(meta.marketCapType());
                     }
                 }
-            } catch (Exception e) {
-                log.debug("[Holdings] sector redis read failed for {}: {}", symbol, e.getMessage());
+                if (meta.marketCapValue() != null) {
+                    holding.setMarketCapValue(meta.marketCapValue());
+                }
+                if (meta.companyName() != null && (holding.getName() == null || holding.getName().isBlank())) {
+                    holding.setName(meta.companyName());
+                }
             }
         }
 
@@ -502,44 +563,37 @@ public class PortfolioCalculator {
             }
         }
 
-        // Equity: Mongo stock_prices_cache — after hours prefer complete last+prev when distinct
-        if (!schemeMf && stockPriceMongoService != null && symbol != null) {
-            try {
-                Map<String, StockPriceDocument> priceDocs = stockPriceMongoService.getPrices(List.of(symbol, cleanSymbol(symbol)));
-                if (priceDocs != null && !priceDocs.isEmpty()) {
-                    StockPriceDocument priceDoc = priceDocs.get(symbol);
-                    if (priceDoc == null) {
-                        priceDoc = priceDocs.get(cleanSymbol(symbol));
+        // Equity: Mongo stock_prices_cache (pre-fetched in batch) — after hours prefer complete last+prev when distinct
+        if (!schemeMf && batchMongoPrices != null && !batchMongoPrices.isEmpty() && symbol != null) {
+            StockPriceDocument priceDoc = batchMongoPrices.get(symbol);
+            if (priceDoc == null) {
+                priceDoc = batchMongoPrices.get(cleanSymbol(symbol));
+            }
+            if (priceDoc != null) {
+                Double mongoLast = priceDoc.getLastPrice() != null && priceDoc.getLastPrice() > 0
+                        ? priceDoc.getLastPrice() : null;
+                Double mongoPrev = priceDoc.getPreviousClose() != null && priceDoc.getPreviousClose() > 0
+                        ? priceDoc.getPreviousClose() : null;
+                boolean mongoComplete = mongoLast != null && mongoPrev != null
+                        && MarketDataService.isDistinctPrior(mongoPrev, mongoLast);
+                if (!isCashOpen() && mongoComplete) {
+                    currentPrice = mongoLast;
+                    previousClosePrice = mongoPrev;
+                    priceSource = HoldingInstrumentClassifier.PRICE_LAST;
+                } else {
+                    if (currentPrice == null && mongoLast != null) {
+                        currentPrice = mongoLast;
+                        priceSource = HoldingInstrumentClassifier.PRICE_LAST;
                     }
-                    if (priceDoc != null) {
-                        Double mongoLast = priceDoc.getLastPrice() != null && priceDoc.getLastPrice() > 0
-                                ? priceDoc.getLastPrice() : null;
-                        Double mongoPrev = priceDoc.getPreviousClose() != null && priceDoc.getPreviousClose() > 0
-                                ? priceDoc.getPreviousClose() : null;
-                        boolean mongoComplete = mongoLast != null && mongoPrev != null
-                                && MarketDataService.isDistinctPrior(mongoPrev, mongoLast);
-                        if (!isCashOpen() && mongoComplete) {
-                            currentPrice = mongoLast;
-                            previousClosePrice = mongoPrev;
-                            priceSource = HoldingInstrumentClassifier.PRICE_LAST;
+                    if (previousClosePrice == null && mongoPrev != null) {
+                        if (!isCashOpen() && currentPrice != null
+                                && !MarketDataService.isDistinctPrior(mongoPrev, currentPrice)) {
+                            log.warn("[Holdings] {} Mongo previousClose still collapsed after hours — omit day P&L.", symbol);
                         } else {
-                            if (currentPrice == null && mongoLast != null) {
-                                currentPrice = mongoLast;
-                                priceSource = HoldingInstrumentClassifier.PRICE_LAST;
-                            }
-                            if (previousClosePrice == null && mongoPrev != null) {
-                                if (!isCashOpen() && currentPrice != null
-                                        && !MarketDataService.isDistinctPrior(mongoPrev, currentPrice)) {
-                                    log.warn("[Holdings] {} Mongo previousClose still collapsed after hours — omit day P&L.", symbol);
-                                } else {
-                                    previousClosePrice = mongoPrev;
-                                }
-                            }
+                            previousClosePrice = mongoPrev;
                         }
                     }
                 }
-            } catch (Exception e) {
-                log.debug("[Holdings] Could not retrieve Mongo price fallback for {}: {}", symbol, e.getMessage());
             }
         }
 
