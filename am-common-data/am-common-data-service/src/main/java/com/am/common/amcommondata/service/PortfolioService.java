@@ -30,6 +30,12 @@ public interface PortfolioService {
     void softDeletePortfolio(String id, String owner);
 
     /**
+     * Restore a soft-deleted personal DEMO (or refresh an active DEMO) to {@link PortfolioKind#DEMO}
+     * with assets copied from {@code template}. No-op / null if missing or wrong owner.
+     */
+    PortfolioModelV1 restoreSoftDeletedAsDemo(String id, String owner, PortfolioModelV1 template);
+
+    /**
      * Replace one Option A class list (bonds | commodities | cash) on a BROKER portfolio.
      * Other class lists and equities are left unchanged.
      */

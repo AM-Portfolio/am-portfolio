@@ -137,7 +137,7 @@ class PortfolioServiceImplTradeIdentityTest {
                                             .currentPrice(e.getCurrentPrice())
                                             .currentValue(e.getCurrentValue())
                                             .build())
-                                    .toList()
+                                    .collect(java.util.stream.Collectors.toList())
                             : null)
                     .audit(AuditMetadata.builder()
                             .createdAt(LocalDateTime.now())

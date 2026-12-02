@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import com.am.common.amcommondata.model.PortfolioModelV1;
 import com.am.common.amcommondata.model.asset.AssetModel;
 import com.am.common.amcommondata.model.asset.equity.EquityModel;
+import com.am.common.amcommondata.model.enums.BrokerType;
 import com.am.common.amcommondata.model.enums.PortfolioKind;
 import com.portfolio.model.portfolio.EquityHoldings;
 import com.portfolio.model.portfolio.PortfolioHoldings;
@@ -196,13 +197,14 @@ public class PortfolioHoldingsMapper {
                 if (equity.getInvestmentValue() != null && equity.getInvestmentValue() > 0) {
                     addedCost = equity.getInvestmentValue();
                 } else if (equity.getAvgBuyingPrice() != null
-                        && !looksLikeInventedCasCost(equity)) {
+                        && !looksLikeInventedCasCost(equity, portfolio.getBrokerType())) {
                     addedCost = equity.getAvgBuyingPrice() * addedQty;
                 }
 
                 // If this is the first time we're seeing this identity, create a new holding
                 if (!equityHoldingsMap.containsKey(key)) {
-                    EquityHoldings holdings = equityHoldingsMapper.toEquityHoldings(equity);
+                    EquityHoldings holdings =
+                            equityHoldingsMapper.toEquityHoldings(equity, portfolio.getBrokerType());
                     // Scheme MF: provisional Symbol=ISIN for quote filtering; identity is always
                     // the ISIN key. PortfolioCalculator.applySchemeMfDisplayLabels rewrites
                     // Symbol/name for the API response without touching Mongo book keys.
@@ -273,7 +275,7 @@ public class PortfolioHoldingsMapper {
             holdings.setAllocationNote(buildAllocationNote(alloc));
             if (available > 0
                     && equity.getAvgBuyingPrice() != null
-                    && !looksLikeInventedCasCost(equity)) {
+                    && !looksLikeInventedCasCost(equity, portfolio.getBrokerType())) {
                 holdings.setInvestmentCost(equity.getAvgBuyingPrice() * available);
             }
         } else {
@@ -304,11 +306,18 @@ public class PortfolioHoldingsMapper {
     }
 
     /**
-     * Older CDSL wire wrote {@code avgBuyingPrice = currentPrice} when CAS had no cost.
+     * Older CDSL / CAS_DEMAT wire wrote {@code avgBuyingPrice = currentPrice} when CAS had no cost.
      * That is not a real basis — treat as unknown so summary stays balance-centric.
+     * Real broker books (Zerodha, Groww, …) keep avg even when it equals LTP (day-0 / mark).
      */
-    static boolean looksLikeInventedCasCost(com.am.common.amcommondata.model.asset.equity.EquityModel equity) {
+    static boolean looksLikeInventedCasCost(
+            com.am.common.amcommondata.model.asset.equity.EquityModel equity,
+            BrokerType brokerType) {
         if (equity == null) {
+            return false;
+        }
+        // Only CAS-style books invent avg=LTP; never strip Zerodha/family broker cost.
+        if (brokerType != BrokerType.CDSL && brokerType != BrokerType.CAS_DEMAT) {
             return false;
         }
         if (equity.getInvestmentValue() != null && equity.getInvestmentValue() > 0) {

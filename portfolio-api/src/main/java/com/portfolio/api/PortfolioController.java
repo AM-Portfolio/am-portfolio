@@ -457,6 +457,31 @@ public class PortfolioController {
     }
 
     /**
+     * Internal personal DEMO ensure — called by am-trade-management so trade inject
+     * uses the same UUID as am-portfolio's personal DEMO clone (not the shared template).
+     * Declared before {@code /internal/{portfolioId}} so {@code demo} is not captured as a path var.
+     */
+    @Hidden
+    @Operation(summary = "Ensure personal DEMO portfolio (internal)", operationId = "ensurePersonalDemoInternal")
+    @GetMapping("/internal/demo")
+    public ResponseEntity<Map<String, String>> ensurePersonalDemoInternal(
+            @RequestParam String ownerId,
+            @RequestHeader(value = "X-Internal-Secret", required = false) String secret) {
+        if (secret == null || !internalSecret.equals(secret)) {
+            log.warn("Unauthorized internal demo ensure attempt rejected ownerId={}", ownerId);
+            return ResponseEntity.status(403).build();
+        }
+        if (ownerId == null || ownerId.isBlank()) {
+            return ResponseEntity.badRequest().build();
+        }
+        PortfolioModelV1 demo = newUserPortfolioFallbackService.ensurePersonalDemoLifecycle(ownerId);
+        if (demo == null || demo.getId() == null) {
+            return ResponseEntity.noContent().build();
+        }
+        return ResponseEntity.ok(Map.of("portfolioId", demo.getId().toString()));
+    }
+
+    /**
      * Internal live portfolio IDs — called by am-analysis orphan guard / reconcile.
      * Declared before {@code /internal/{portfolioId}} so {@code ids} is never captured as a path var.
      */
