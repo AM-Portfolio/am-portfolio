@@ -46,6 +46,9 @@ public class PortfolioHoldingsService {
     /** Coalesce concurrent summary+holdings enrich so cold path pays once. */
     private final ConcurrentHashMap<String, CompletableFuture<PortfolioHoldings>> enrichInFlight =
             new ConcurrentHashMap<>();
+    /** Throttle background symbol heal per portfolio so unresolved ISINs never hammer market-data. */
+    private static final long HEAL_COOLDOWN_MS = 30 * 60_000L;
+    private final ConcurrentHashMap<String, Long> healLastAttemptMs = new ConcurrentHashMap<>();
 
     private final PortfolioService portfolioService;
     private final PortfolioHoldingsMapper portfolioHoldingsMapper;
@@ -494,15 +497,25 @@ public class PortfolioHoldingsService {
             if (!needsHeal) {
                 continue;
             }
-            try {
-                if (portfolioEquitySymbolNormalizer.normalizePortfolioAndDetectChange(portfolio)) {
-                    // savePortfolioDocument updates this id only — does NOT run broker twin dedupe.
-                    portfolioService.savePortfolioDocument(portfolio);
-                    log.info("Healed short/ISIN equity symbols for portfolio {}", portfolio.getId());
-                }
-            } catch (Exception ex) {
-                log.warn("Symbol heal skipped for portfolio {}: {}", portfolio.getId(), ex.getMessage());
+            String healKey = portfolio.getId() != null ? portfolio.getId().toString() : "unknown";
+            long nowMs = System.currentTimeMillis();
+            Long prevMs = healLastAttemptMs.get(healKey);
+            if (prevMs != null && (nowMs - prevMs) < HEAL_COOLDOWN_MS) {
+                continue;
             }
+            healLastAttemptMs.put(healKey, nowMs);
+            final PortfolioModelV1 target = portfolio;
+            CompletableFuture.runAsync(() -> {
+                try {
+                    if (portfolioEquitySymbolNormalizer.normalizePortfolioAndDetectChange(target)) {
+                        // savePortfolioDocument updates this id only — does NOT run broker twin dedupe.
+                        portfolioService.savePortfolioDocument(target);
+                        log.info("Healed short/ISIN equity symbols for portfolio {}", target.getId());
+                    }
+                } catch (Exception ex) {
+                    log.warn("Symbol heal skipped for portfolio {}: {}", target.getId(), ex.getMessage());
+                }
+            }, taskExecutor);
         }
     }
 
