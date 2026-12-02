@@ -184,7 +184,7 @@ class PortfolioCalculatorTest {
         gold.setAverageBuyingPrice(14.68);
         gold.setInvestmentCost(102.76);
         MarketData md = MarketData.builder().symbol("INF277KA1976").lastPrice(13.3).previousClose(13.5).build();
-        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("INF277KA1976", md));
+        lenient().when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("INF277KA1976", md));
         lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
@@ -203,7 +203,7 @@ class PortfolioCalculatorTest {
         bees.setAverageBuyingPrice(200.0);
         bees.setInvestmentCost(2000.0);
         MarketData md = MarketData.builder().symbol("NIFTYBEES").lastPrice(292.0).previousClose(295.0).build();
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("NIFTYBEES", md));
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("NIFTYBEES", md));
         lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
@@ -233,7 +233,7 @@ class PortfolioCalculatorTest {
         equity.setInvestmentCost(8000.0);
 
         MarketData md = MarketData.builder().symbol("HDFCBANK").lastPrice(857.0).previousClose(860.0).build();
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("HDFCBANK", md));
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("HDFCBANK", md));
         lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
