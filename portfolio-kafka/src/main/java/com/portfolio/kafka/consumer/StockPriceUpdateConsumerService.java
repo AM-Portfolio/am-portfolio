@@ -43,6 +43,26 @@ public class StockPriceUpdateConsumerService {
     private final org.springframework.beans.factory.ObjectProvider<PortfolioMarketDataRedisService> marketDataRedis;
     private final org.springframework.beans.factory.ObjectProvider<com.portfolio.marketdata.service.MarketDataService> marketDataService;
 
+    @org.springframework.beans.factory.annotation.Value("${KAFKA_STOCK_AUDIT_SYMBOLS:}")
+    private String auditSymbolsCsv;
+
+    private volatile java.util.Set<String> auditSymbols;
+
+    private boolean isAudited(String symbol) {
+        java.util.Set<String> cached = auditSymbols;
+        if (cached == null) {
+            cached = auditSymbolsCsv == null || auditSymbolsCsv.isBlank()
+                    ? java.util.Set.of()
+                    : java.util.Arrays.stream(auditSymbolsCsv.split(","))
+                            .map(String::trim)
+                            .filter(s -> !s.isEmpty())
+                            .map(s -> s.toUpperCase(java.util.Locale.ROOT))
+                            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+            auditSymbols = cached;
+        }
+        return !cached.isEmpty() && cached.contains(symbol.toUpperCase(java.util.Locale.ROOT));
+    }
+
     public StockPriceUpdateConsumerService(
             ObjectMapper objectMapper,
             StockPriceMongoService stockPriceMongoService,
@@ -103,6 +123,10 @@ public class StockPriceUpdateConsumerService {
                         String sym = cleanSymbol(sd.getSymbol());
                         if (sym == null || sym.isBlank()) {
                             continue;
+                        }
+                        if (isAudited(sym)) {
+                            log.info("[PriceAudit] symbol={} lastPrice={} previousClose={} change={} changePercent={}",
+                                    sym, sd.getLastPrice(), sd.getPreviousClose(), sd.getChange(), sd.getChangePercent());
                         }
                         StockPriceDocument doc = StockPriceDocument.builder()
                                 .symbol(sym)
