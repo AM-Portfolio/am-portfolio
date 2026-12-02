@@ -201,6 +201,16 @@ public final class HoldingInstrumentClassifier {
         return false;
     }
 
+    public static boolean isSchemeMfHolding(String assetClass, String symbol, String isin, String name) {
+        if (quarantineEquityLtp(assetClass, symbol, isin, name)) {
+            return true;
+        }
+        if (looksLikeListedEtfTicker(symbol) || nameSuggestsEtf(name)) {
+            return false;
+        }
+        return isSchemeMfIsin(isin) || isSchemeMfIsin(symbol);
+    }
+
     public static boolean nameSuggestsEtf(String name) {
         if (name == null || name.isBlank()) {
             return false;

@@ -252,10 +252,8 @@ public class PortfolioCalculator {
             if (h == null || h.getSymbol() == null || h.getSymbol().isBlank()) {
                 continue;
             }
-            boolean schemeMf = HoldingInstrumentClassifier.quarantineEquityLtp(
-                    h.getAssetClass(), h.getSymbol(), h.getIsin(), h.getName())
-                    || HoldingInstrumentClassifier.isSchemeMfIsin(h.getIsin())
-                    || HoldingInstrumentClassifier.isSchemeMfIsin(h.getSymbol());
+            boolean schemeMf = HoldingInstrumentClassifier.isSchemeMfHolding(
+                    h.getAssetClass(), h.getSymbol(), h.getIsin(), h.getName());
             if (schemeMf) {
                 continue;
             }
@@ -328,10 +326,8 @@ public class PortfolioCalculator {
             }
             String isin = h.getIsin();
             String symbol = h.getSymbol();
-            if (HoldingInstrumentClassifier.quarantineEquityLtp(
-                    h.getAssetClass(), symbol, isin, h.getName())
-                    || HoldingInstrumentClassifier.isSchemeMfIsin(isin)
-                    || HoldingInstrumentClassifier.isSchemeMfIsin(symbol)) {
+            if (HoldingInstrumentClassifier.isSchemeMfHolding(
+                    h.getAssetClass(), symbol, isin, h.getName())) {
                 String key = firstNonBlank(isin, symbol);
                 if (key != null) {
                     isins.add(key);
@@ -504,10 +500,8 @@ public class PortfolioCalculator {
                 ? holding.getImportMarkPrice()
                 : null;
 
-        boolean schemeMf = HoldingInstrumentClassifier.quarantineEquityLtp(
-                holding.getAssetClass(), symbol, holding.getIsin(), holding.getName())
-                || HoldingInstrumentClassifier.isSchemeMfIsin(holding.getIsin())
-                || HoldingInstrumentClassifier.isSchemeMfIsin(symbol);
+        boolean schemeMf = HoldingInstrumentClassifier.isSchemeMfHolding(
+                holding.getAssetClass(), symbol, holding.getIsin(), holding.getName());
 
         // Scheme MF: NAV + prior NAV (never equity LTP / Kafka stock_prices_cache)
         if (schemeMf && mfMarks != null && !mfMarks.isEmpty()) {
