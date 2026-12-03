@@ -150,5 +150,21 @@ class TopMoverUtilsTest {
         assertEquals("Tech", result.getTopGainers().get(0).getSector());
     }
 
+    @Test void buildTopMoversResponse_portfolioAttachesQtyAndRanksByDayImpact() {
+        Map<String, MarketData> data = Map.of(
+                "SMALL", md(110, 100, 100),
+                "BIG", md(105, 100, 100));
+        Map<String, Double> qty = Map.of("SMALL", 1.0, "BIG", 100.0);
+        Map<String, Double> invested = Map.of("SMALL", 100.0, "BIG", 10_000.0);
+        GainerLoser result = TopMoverUtils.buildTopMoversResponse(
+                List.of("SMALL", "BIG"), data, 5, "p1", true, null, qty, invested);
+        assertEquals(2, result.getTopGainers().size());
+        // BIG has larger day ₹ impact (100×5) vs SMALL (1×10).
+        assertEquals("BIG", result.getTopGainers().get(0).getSymbol());
+        assertEquals(100.0, result.getTopGainers().get(0).getQuantity());
+        assertEquals(10_500.0, result.getTopGainers().get(0).getMarketValue());
+        assertEquals(10_000.0, result.getTopGainers().get(0).getInvestedAmount());
+    }
+
     @Test void roundToTwoDecimals() { assertEquals(3.15, TopMoverUtils.roundToTwoDecimals(3.145)); }
 }

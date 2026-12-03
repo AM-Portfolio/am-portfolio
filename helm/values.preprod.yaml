@@ -60,3 +60,12 @@ env:
   PORTFOLIO_REDIS_ENABLED: "true"
   # Diversification A/B/C + always emit Volatility (incl. insufficient-hist placeholder)
   PORTFOLIO_INTEL_HEALTH_V2: "true"
+  # Env list replaces am.security.public-paths defaults — keep Trade S2S paths.
+  AM_SECURITY_PUBLIC_PATHS_0: "/actuator/**"
+  AM_SECURITY_PUBLIC_PATHS_1: "/health"
+  AM_SECURITY_PUBLIC_PATHS_2: "/swagger-ui.html"
+  AM_SECURITY_PUBLIC_PATHS_3: "/swagger-ui/**"
+  AM_SECURITY_PUBLIC_PATHS_4: "/v3/api-docs/**"
+  AM_SECURITY_PUBLIC_PATHS_5: "/api-docs/**"
+  AM_SECURITY_PUBLIC_PATHS_6: "/v1/portfolios/internal/**"
+  AM_SECURITY_PUBLIC_PATHS_7: "/v1/portfolios/sync"

@@ -323,8 +323,10 @@ management:
       show-details: always
       validate-group-membership: false
       group:
+        # Mongo stays on /actuator/health details, but must not gate kube Ready
+        # (sticky Redis / fail-open reads still serve during mongo blips).
         readiness:
-          include: mongo,readinessState
+          include: readinessState
   metrics:
     tags:
       application: ${spring.application.name}

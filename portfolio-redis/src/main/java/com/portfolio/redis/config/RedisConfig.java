@@ -92,12 +92,12 @@ public class RedisConfig {
             log.warn("No Redis password provided, connecting without authentication");
         }
 
-        // 5s command timeout + Micrometer tracing for Redis spans.
+        // 1s command timeout + Micrometer tracing for Redis spans (fail-open fast).
         // Safe only if no Redis I/O runs during bean @PostConstruct: tracing finish() on the
         // epoll thread can resolve Spring beans (Prometheus exemplars); that deadlocks if the
         // factory lock is still held. ETF warm moved to ApplicationReadyEvent for that reason.
         LettuceClientConfiguration clientConfig = LettuceClientConfiguration.builder()
-            .commandTimeout(Duration.ofSeconds(5))
+            .commandTimeout(Duration.ofSeconds(1))
             .clientResources(DefaultClientResources.builder()
                 .tracing(new MicrometerTracing(observationRegistry, "redis"))
                 .build())
