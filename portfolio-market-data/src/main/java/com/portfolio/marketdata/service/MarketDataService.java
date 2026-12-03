@@ -936,13 +936,13 @@ public class MarketDataService {
             // Collapsed last≈prev / missing prev: repair any session (cache-first; hist only on miss).
             repairCollapsedPreviousClose(result);
         }
-        // Phase 4.2 Sprint 1: during cash hours keep Kafka/am-market previousClose.
-        // In-pod priorCloseCache was swapping baselines (TCS holdings % vs heatmap drift).
         if (!cashOpen) {
             reconcilePreviousCloseFromCache(result);
         }
-        if (!cashOpen && !skipHistRepair) {
-            // After hours: also hist-repair wrong-but-distinct previousClose (not only collapsed).
+        // Wrong-but-distinct previousClose must also be repaired during cash hours.
+        // When Kafka live ticks stall, Redis/Mongo keep a stale prior (e.g. RELIANCE 1373.9)
+        // while LTP refreshes from OHLC → Holdings/Heatmap 1D% diverge from market live-ltp.
+        if (!skipHistRepair) {
             repairWrongDistinctPreviousClose(result);
         }
         return result;
@@ -1022,7 +1022,11 @@ public class MarketDataService {
                                 .build())
                         .build();
                 result.put(doc.getSymbol(), md);
-                if (previousClose != null && isDistinctPrior(previousClose, usable)) {
+                // Cash hours: Kafka may be idle while Mongo still has a distinct but stale prior.
+                // Do not freeze that baseline as authoritative — hist/live repair must be allowed.
+                if (!cashOpen
+                        && previousClose != null
+                        && isDistinctPrior(previousClose, usable)) {
                     MONGO_PREV_AUTHORITATIVE.get().add(doc.getSymbol());
                 }
                 if (!sessionClose) {
@@ -1083,8 +1087,9 @@ public class MarketDataService {
     }
 
     /**
-     * After hours: vendor previousClose can be wrong but still distinct from last (TCS 2472 vs 2460).
-     * Hist-resolve official prior when cache miss; apply when relative drift vs vendor exceeds 15 bps.
+     * Vendor/Mongo previousClose can be wrong but still distinct from last (TCS 2472 vs 2460,
+     * RELIANCE 1373.9 vs authentic 1349.1). Hist-resolve official prior when cache miss;
+     * apply when relative drift vs vendor exceeds 15 bps. Runs in cash hours too when Kafka stalls.
      */
     void repairWrongDistinctPreviousClose(Map<String, MarketData> result) {
         if (result == null || result.isEmpty()) {
