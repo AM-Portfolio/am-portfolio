@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
 
 import java.time.LocalDateTime;
@@ -13,6 +15,7 @@ import java.util.UUID;
 
 import com.am.common.amcommondata.model.asset.equity.EquityModel;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -26,9 +29,11 @@ import com.am.common.amcommondata.model.demat.DematAccountModel;
 import com.am.common.amcommondata.model.enums.BrokerType;
 import com.am.common.amcommondata.model.family.FamilyMember;
 import com.am.common.amcommondata.model.nps.NpsDocumentMeta;
+import com.am.common.amcommondata.repository.portfolio.PortfolioDocumentRepository;
 import com.am.common.amcommondata.service.PortfolioService;
 import com.portfolio.service.cas.CasImportService;
 import com.portfolio.service.family.FamilyMemberService;
+import com.portfolio.service.nav.PortfolioBookNavResolver;
 import com.portfolio.service.nps.NpsImportService;
 
 @ExtendWith(MockitoExtension.class)
@@ -42,9 +47,24 @@ class AccountsHubServiceTest {
     private PortfolioService portfolioService;
     @Mock
     private FamilyMemberService familyMemberService;
+    @Mock
+    private PortfolioBookNavResolver bookNavResolver;
+    @Mock
+    private PortfolioDocumentRepository portfolioDocumentRepository;
 
     @InjectMocks
     private AccountsHubService accountsHubService;
+
+    @BeforeEach
+    void stubBookNav() {
+        lenient().when(bookNavResolver.resolve(any(PortfolioModelV1.class))).thenAnswer(inv -> {
+            PortfolioModelV1 p = inv.getArgument(0);
+            if (p == null) {
+                return 0.0;
+            }
+            return p.getTotalValue() != null ? p.getTotalValue() : 0.0;
+        });
+    }
 
     @Test
     void hubForUser_composesIdentityStatsAndPortfolios() {
@@ -488,5 +508,35 @@ class AccountsHubServiceTest {
                 942866.0 + 106711.0 + 127188.0,
                 AccountsHubService.sumValueForMemberId(demat, allBooks, List.of(), "fm1"),
                 0.01);
+    }
+
+    @Test
+    void hubForUser_healsOrphanFamilyStampOntoPrimary() {
+        AccountsHubService.invalidateXirrCache("u1");
+        when(casImportService.accountsForOwnerAllPersonas("u1")).thenReturn(List.of());
+        when(casImportService.latestMeta("u1")).thenReturn(Optional.empty());
+        when(npsImportService.listMetasForOwner("u1")).thenReturn(List.of());
+        when(npsImportService.latestMeta("u1")).thenReturn(Optional.empty());
+        when(familyMemberService.listForOwner("u1")).thenReturn(List.of());
+        UUID orphanId = UUID.randomUUID();
+        when(portfolioService.getPortfoliosByUserId("u1")).thenReturn(List.of(
+                PortfolioModelV1.builder()
+                        .id(orphanId)
+                        .name("Kotak")
+                        .brokerType(BrokerType.KOTAK)
+                        .totalValue(5000.0)
+                        .assetCount(3)
+                        .familyMemberId("deleted-fm")
+                        .familyMemberName("Ghost")
+                        .build()));
+        when(portfolioDocumentRepository.findById(orphanId.toString())).thenReturn(Optional.empty());
+
+        AccountsHubModel hub = accountsHubService.hubForUser("u1");
+
+        assertEquals(1, hub.getPortfolios().size());
+        AccountsPortfolioRow row = hub.getPortfolios().get(0);
+        assertEquals("Kotak", row.getDisplayName());
+        assertNull(row.getFamilyMemberId());
+        assertEquals(5000.0, row.getCurrent(), 0.01);
     }
 }

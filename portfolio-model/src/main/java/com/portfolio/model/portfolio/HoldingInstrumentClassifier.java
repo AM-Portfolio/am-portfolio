@@ -50,7 +50,8 @@ public final class HoldingInstrumentClassifier {
             return false;
         }
         String u = isinOrSymbol.trim().toUpperCase(Locale.ROOT);
-        if (!u.startsWith("INF")) {
+        // Indian scheme ISINs are 12 chars (INF + 9). Never treat cash equities like INFY as MF.
+        if (u.length() != 12 || !u.startsWith("INF")) {
             return false;
         }
         return !looksLikeListedEtfTicker(u);
@@ -136,8 +137,7 @@ public final class HoldingInstrumentClassifier {
         if (id == null) {
             return false;
         }
-        String u = id.trim().toUpperCase(Locale.ROOT);
-        return u.startsWith("INF");
+        return isSchemeMfIsin(id);
     }
 
     public static boolean looksLikeEtfSymbol(String symbol) {
@@ -145,7 +145,8 @@ public final class HoldingInstrumentClassifier {
             return false;
         }
         String u = symbol.trim().toUpperCase(Locale.ROOT);
-        if (u.startsWith("INF")) {
+        // Full INF* scheme codes only — INFY / INFOMEDIA are cash equities, not ETFs.
+        if (isSchemeMfIsin(u)) {
             return true;
         }
         return looksLikeListedEtfTicker(u);
@@ -335,8 +336,8 @@ public final class HoldingInstrumentClassifier {
         if (looksLikeListedEtfTicker(symbol) || nameSuggestsEtf(name)) {
             return PRODUCT_ETF;
         }
-        if (quarantineEquityLtp(assetClass, symbol, isin, name)
-                || (isMutualFundDematClass(assetClass) && !nameSuggestsEtf(name))) {
+        // Never blanket mutual_fund_demat → MF (INFY cash equity is often tagged demat).
+        if (isSchemeMfHolding(assetClass, symbol, isin, name)) {
             return PRODUCT_MUTUAL_FUND;
         }
         // Bare INF* scheme codes are Mutual Funds, not ETF (listed ETF tickers already returned above).
