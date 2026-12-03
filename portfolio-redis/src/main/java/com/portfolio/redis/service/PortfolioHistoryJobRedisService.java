@@ -28,8 +28,16 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class PortfolioHistoryJobRedisService {
 
-    private static final String JOB_PREFIX = "portfolio:history:job:";
-    private static final String LOCK_PREFIX = "portfolio:history:lock:";
+    @Value("${REDIS_KEY_PREFIX:portfolio:}")
+    private String redisKeyPrefix;
+
+    private String jobPrefix() {
+        return redisKeyPrefix + "history:job:";
+    }
+
+    private String lockPrefix() {
+        return redisKeyPrefix + "history:lock:";
+    }
 
     /** Delete lock key only when the caller still owns the token. */
     private static final DefaultRedisScript<Long> UNLOCK_IF_OWNER = new DefaultRedisScript<>(
@@ -61,7 +69,7 @@ public class PortfolioHistoryJobRedisService {
             return Optional.empty();
         }
         try {
-            Map<Object, Object> raw = stringRedisTemplate.opsForHash().entries(JOB_PREFIX + userId);
+            Map<Object, Object> raw = stringRedisTemplate.opsForHash().entries(jobPrefix() + userId);
             if (raw == null || raw.isEmpty()) {
                 return Optional.empty();
             }
@@ -112,7 +120,7 @@ public class PortfolioHistoryJobRedisService {
             return;
         }
         try {
-            String key = JOB_PREFIX + state.getUserId();
+            String key = jobPrefix() + state.getUserId();
             Map<String, String> map = toHash(state);
             stringRedisTemplate.opsForHash().putAll(key, map);
             stringRedisTemplate.expire(key, Duration.ofHours(Math.max(1, jobTtlHours)));
@@ -131,7 +139,7 @@ public class PortfolioHistoryJobRedisService {
         try {
             String token = UUID.randomUUID().toString();
             Boolean ok = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(LOCK_PREFIX + userId, token, lockTtl());
+                    .setIfAbsent(lockPrefix() + userId, token, lockTtl());
             return Boolean.TRUE.equals(ok) ? Optional.of(token) : Optional.empty();
         } catch (Exception e) {
             log.warn("[HistoryJob] Redis lock failed userId={} — fail-open: {}", userId, e.getMessage());
@@ -147,7 +155,7 @@ public class PortfolioHistoryJobRedisService {
         try {
             Long ok = stringRedisTemplate.execute(
                     RENEW_IF_OWNER,
-                    List.of(LOCK_PREFIX + userId),
+                    List.of(lockPrefix() + userId),
                     token,
                     String.valueOf(lockTtl().toMillis()));
             return ok != null && ok > 0;
@@ -166,7 +174,7 @@ public class PortfolioHistoryJobRedisService {
             return;
         }
         try {
-            stringRedisTemplate.execute(UNLOCK_IF_OWNER, List.of(LOCK_PREFIX + userId), token);
+            stringRedisTemplate.execute(UNLOCK_IF_OWNER, List.of(lockPrefix() + userId), token);
         } catch (Exception e) {
             log.warn("[HistoryJob] Redis unlock failed userId={}: {}", userId, e.getMessage());
         }
@@ -179,7 +187,7 @@ public class PortfolioHistoryJobRedisService {
             return;
         }
         try {
-            stringRedisTemplate.delete(LOCK_PREFIX + userId);
+            stringRedisTemplate.delete(lockPrefix() + userId);
         } catch (Exception e) {
             log.warn("[HistoryJob] Redis unlock failed userId={}: {}", userId, e.getMessage());
         }
@@ -217,7 +225,7 @@ public class PortfolioHistoryJobRedisService {
     private long nextGeneration(String userId, HistoryJobState existing) {
         if (usable()) {
             try {
-                Long gen = stringRedisTemplate.opsForHash().increment(JOB_PREFIX + userId, "generation", 1L);
+                Long gen = stringRedisTemplate.opsForHash().increment(jobPrefix() + userId, "generation", 1L);
                 if (gen != null && gen > 0) {
                     return gen;
                 }

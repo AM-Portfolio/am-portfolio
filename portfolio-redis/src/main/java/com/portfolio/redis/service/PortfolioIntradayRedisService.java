@@ -24,13 +24,16 @@ public class PortfolioIntradayRedisService {
     private boolean isRedisEnabled;
 private final RedisTemplate<String, IntradayDataPoint[]> portfolioIntradayRedisTemplate;
 
-    private static final String KEY_PREFIX = "portfolio:intraday:v12:";
+    @Value("${REDIS_KEY_PREFIX:portfolio:}")
+    private String redisKeyPrefix;
+
+    private static final String KEY_SUFFIX = "intraday:v12:";
     private static final int MARKET_HOURS_TTL_MINUTES = 2;
     private static final int OFF_MARKET_HOURS_TTL_MINUTES = 30;
 
     private String buildKey(String userId, String portfolioId) {
         String safePortfolioId = (portfolioId != null && !portfolioId.trim().isEmpty()) ? portfolioId : "all";
-        return KEY_PREFIX + userId + ":" + safePortfolioId;
+        return redisKeyPrefix + KEY_SUFFIX + userId + ":" + safePortfolioId;
     }
 
     public void cacheIntradayData(String userId, String portfolioId, List<IntradayDataPoint> data, boolean isMarketOpen) {

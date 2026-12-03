@@ -72,7 +72,15 @@ import java.util.stream.Collectors;
 public class PortfolioUpdateConsumerService {
 
     // ── De-duplication constants ─────────────────────────────────────────────
-    private static final String DEDUP_KEY_PREFIX = "kafka:dedup:portfolio-update:";
+    @Value("${REDIS_KEY_PREFIX:}")
+    private String redisKeyPrefix;
+
+    private String dedupKeyPrefix() {
+        if (redisKeyPrefix == null || redisKeyPrefix.isBlank()) {
+            return "kafka:dedup:portfolio-update:";
+        }
+        return redisKeyPrefix + "kafka:dedup:portfolio-update:";
+    }
     private static final int    DEDUP_TTL_HOURS  = 24;
 
     // ── Dependencies ─────────────────────────────────────────────────────────
@@ -142,7 +150,7 @@ public class PortfolioUpdateConsumerService {
                 // Use the producer-assigned eventId for stable deduplication (CloudEvents standard).
                 // Fall back to offset-based key for older messages that pre-date this field.
                 String dedupKey = (event.getEventId() != null)
-                        ? DEDUP_KEY_PREFIX + "eventId:" + event.getEventId()
+                        ? dedupKeyPrefix() + "eventId:" + event.getEventId()
                         : buildDedupKey("TRADE", event.getId(), offset, partition);
 
                 if (isDuplicate(dedupKey)) {
@@ -494,7 +502,7 @@ public class PortfolioUpdateConsumerService {
      * which is the correct granularity for at-least-once deduplication.
      */
     private String buildDedupKey(String source, String portfolioId, long offset, int partition) {
-        return DEDUP_KEY_PREFIX + consumerGroupId + ":" + source + ":" + portfolioId
+        return dedupKeyPrefix() + consumerGroupId + ":" + source + ":" + portfolioId
                 + ":p" + partition + ":o" + offset;
     }
 

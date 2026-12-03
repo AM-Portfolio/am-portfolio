@@ -18,24 +18,29 @@ public class UserSessionRedisService {
     @org.springframework.beans.factory.annotation.Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 private final StringRedisTemplate redisTemplate;
-    private static final String ACTIVE_USERS_KEY = "portfolio:active_users";
+    @Value("${REDIS_KEY_PREFIX:portfolio:}")
+    private String redisKeyPrefix;
+
+    private String activeUsersKey() {
+        return redisKeyPrefix + "active_users";
+    }
 
     public void addActiveUser(String userId) {
         if (!isRedisEnabled) return;
-        redisTemplate.opsForSet().add(ACTIVE_USERS_KEY, userId);
+        redisTemplate.opsForSet().add(activeUsersKey(), userId);
     }
 
     public void removeActiveUser(String userId) {
         if (!isRedisEnabled) return;
-        redisTemplate.opsForSet().remove(ACTIVE_USERS_KEY, userId);
+        redisTemplate.opsForSet().remove(activeUsersKey(), userId);
     }
 
     public boolean isUserActive(String userId) {
-        return Boolean.TRUE.equals(redisTemplate.opsForSet().isMember(ACTIVE_USERS_KEY, userId));
+        return Boolean.TRUE.equals(redisTemplate.opsForSet().isMember(activeUsersKey(), userId));
     }
 
     public Set<String> getActiveUsers() {
-        return redisTemplate.opsForSet().members(ACTIVE_USERS_KEY);
+        return redisTemplate.opsForSet().members(activeUsersKey());
     }
 }
 

@@ -55,36 +55,36 @@ spring:
       username: ${PROJ_REDIS_USERNAME:}
       portfolio-mover:
         ttl: 900 # 15 minutes in seconds
-        key-prefix: "portfolio:analysis:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}analysis:"
       portfolio-summary:
         ttl: 300 # 5 minutes off-hours sticky AS_OF / document NAV
         cash-hours-ttl: 90 # live reprice window while cash session is open
-        key-prefix: "portfolio:summary:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}summary:"
       portfolio-heatmap:
         ttl: 900 # off-hours; cash hours use cash-hours-ttl
         cash-hours-ttl: 90 # keep mosaic near quote TTL while market open
-        key-prefix: "portfolio:heatmap:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}heatmap:"
       portfolio-market-data:
-        key-prefix: "portfolio:mktdata:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}mktdata:"
         # Note: TTL is computed dynamically by PortfolioMarketDataRedisService.computeSmartTtl()
       portfolio-holdings:
         ttl: 300 # 5 minutes off-hours; cash hours use smart 90s TTL in PortfolioHoldingsRedisService
-        key-prefix: "portfolio:holdings:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}holdings:"
       portfolio-intel:
         ttl: 300 # 5 minutes — keep Summary/X-Ray on one calc window outside live session
-        key-prefix: "portfolio:intel:v3:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}intel:v3:"
       portfolio-intel-hist:
         ttl: 300 # seconds — regression β / history for stress (longer than Overview)
-        key-prefix: "portfolio:intel-hist:v1:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}intel-hist:v1:"
       basket-etf:
         ttl: 86400 # 24 hours — enriched ETF constituents
-        key-prefix: "basket:etf:enriched:v6:"
+        key-prefix: "${REDIS_KEY_PREFIX:basket:}etf:enriched:v6:"
       basket-secmatch:
         ttl: 21600 # 6 hours — security name→ISIN matches
-        key-prefix: "basket:secmatch:"
+        key-prefix: "${REDIS_KEY_PREFIX:basket:}secmatch:"
       basket-catalog:
         ttl: 3600 # 1 hour — curated basket themes
-        key-prefix: "basket:catalog:"
+        key-prefix: "${REDIS_KEY_PREFIX:basket:}catalog:"
       market-indices:
         ttl: 129600 # 30 Days in seconds
         key-prefix: "market-indices:indices:"
