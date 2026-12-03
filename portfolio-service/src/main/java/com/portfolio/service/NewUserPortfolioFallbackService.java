@@ -46,8 +46,24 @@ import java.util.stream.Collectors;
 @Slf4j
 public class NewUserPortfolioFallbackService {
 
-    private static final String DISMISSED_KEY_PREFIX = "demo:dismissed:";
-    private static final String PERSONAL_DEMO_KEY_PREFIX = "demo:personal:";
+    @Value("${REDIS_KEY_PREFIX:}")
+    private String redisKeyPrefix;
+
+    private String dismissedKey(String userId) {
+        return demoKeyRoot("demo:dismissed:") + userId;
+    }
+
+    private String personalDemoKey(String userId) {
+        return demoKeyRoot("demo:personal:") + userId;
+    }
+
+    private String demoKeyRoot(String suffix) {
+        if (redisKeyPrefix == null || redisKeyPrefix.isBlank()) {
+            return suffix;
+        }
+        return redisKeyPrefix + suffix;
+    }
+
     private static final String DEMO_DISPLAY_NAME = "Demo Portfolio";
 
     private final PortfolioService portfolioService;
@@ -329,7 +345,7 @@ public class NewUserPortfolioFallbackService {
      * Demo visibility is driven by real-broker eligibility only.
      */
     public void dismissForUser(String userId) {
-        String key = DISMISSED_KEY_PREFIX + userId;
+        String key = dismissedKey(userId);
         try {
             Boolean removed = redisTemplate.delete(key);
             log.info("[DemoPortfolio] Cleared legacy dismiss flag for user {} (removed={})", userId, removed);
@@ -508,7 +524,7 @@ public class NewUserPortfolioFallbackService {
             return;
         }
         try {
-            redisTemplate.opsForValue().set(PERSONAL_DEMO_KEY_PREFIX + userId, portfolioId);
+            redisTemplate.opsForValue().set(personalDemoKey(userId), portfolioId);
         } catch (Exception e) {
             log.warn("[DemoPortfolio] Failed to remember personal DEMO id for {}: {}", userId, e.getMessage());
         }
@@ -519,7 +535,7 @@ public class NewUserPortfolioFallbackService {
             return;
         }
         try {
-            redisTemplate.delete(PERSONAL_DEMO_KEY_PREFIX + userId);
+            redisTemplate.delete(personalDemoKey(userId));
         } catch (Exception e) {
             log.warn("[DemoPortfolio] Failed to clear personal DEMO id for {}: {}", userId, e.getMessage());
         }
@@ -527,7 +543,7 @@ public class NewUserPortfolioFallbackService {
 
     private String recalledPersonalDemoId(String userId) {
         try {
-            return redisTemplate.opsForValue().get(PERSONAL_DEMO_KEY_PREFIX + userId);
+            return redisTemplate.opsForValue().get(personalDemoKey(userId));
         } catch (Exception e) {
             log.warn("[DemoPortfolio] Failed to recall personal DEMO id for {}: {}", userId, e.getMessage());
             return null;
