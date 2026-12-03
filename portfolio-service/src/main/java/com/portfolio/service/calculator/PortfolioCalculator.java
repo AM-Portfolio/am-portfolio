@@ -627,11 +627,17 @@ public class PortfolioCalculator {
                 holding.setCurrentValue(round(currentValue));
 
                 // Real cost only — never invent Invested/Return from mark (mail/CAS).
-                boolean costKnown = (holding.getAverageBuyingPrice() != null && holding.getAverageBuyingPrice() > 0)
-                        || (holding.getInvestmentCost() != null && holding.getInvestmentCost() > 0);
-                if (costKnown && holding.getInvestmentCost() != null && holding.getInvestmentCost() > 0) {
-                    double gainLoss = currentValue - holding.getInvestmentCost();
-                    double gainLossPct = (gainLoss / holding.getInvestmentCost()) * 100;
+                Double investmentCost = holding.getInvestmentCost();
+                Double averageBuyingPrice = holding.getAverageBuyingPrice();
+                if ((investmentCost == null || investmentCost <= 0)
+                        && averageBuyingPrice != null && averageBuyingPrice > 0
+                        && holding.getQuantity() > 0) {
+                    investmentCost = averageBuyingPrice * holding.getQuantity();
+                    holding.setInvestmentCost(investmentCost);
+                }
+                if (investmentCost != null && investmentCost > 0) {
+                    double gainLoss = currentValue - investmentCost;
+                    double gainLossPct = (gainLoss / investmentCost) * 100;
                     holding.setGainLoss(round(gainLoss));
                     holding.setGainLossPercentage(round(gainLossPct));
                 } else {
