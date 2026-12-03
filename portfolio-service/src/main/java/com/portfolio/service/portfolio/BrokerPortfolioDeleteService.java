@@ -76,6 +76,17 @@ public class BrokerPortfolioDeleteService {
     }
 
     /**
+     * Direct Mongo id first, then the name-based public id the list API returns.
+     */
+    private PortfolioModelV1 resolveOwnedPortfolio(UUID publicId, String ownerId) {
+        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(publicId);
+        if (portfolio != null) {
+            return portfolio;
+        }
+        return portfolioService.findByOwnerAndPublicId(ownerId, publicId);
+    }
+
+    /**
      * Ownership + broker-kind check used by internal verify and before delete.
      */
     public void assertOwnedBrokerPortfolio(String portfolioId, String ownerId) {
@@ -89,7 +100,7 @@ public class BrokerPortfolioDeleteService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid portfolioId");
         }
 
-        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
+        PortfolioModelV1 portfolio = resolveOwnedPortfolio(id, ownerId);
         if (portfolio == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Portfolio not found");
         }
@@ -110,7 +121,7 @@ public class BrokerPortfolioDeleteService {
     public void deleteOwnedPortfolio(String portfolioId, String ownerId) {
         assertOwnedBrokerPortfolio(portfolioId, ownerId);
         final UUID id = UUID.fromString(portfolioId);
-        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
+        PortfolioModelV1 portfolio = resolveOwnedPortfolio(id, ownerId);
         if (portfolio == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Portfolio not found");
         }
@@ -119,8 +130,9 @@ public class BrokerPortfolioDeleteService {
         String idStr = id.toString();
         String familyMemberId = portfolio.getFamilyMemberId();
 
-        // Phase 2.1 Sprint 1: Hard delete Mongo first
-        portfolioService.deletePortfolioByIdAndOwner(idStr, ownerId);
+        if (!portfolioService.deleteByOwnerAndPublicId(ownerId, id)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Portfolio changed before deletion");
+        }
 
         // Phase 2.2 Sprint 1: Use centralized cache invalidation if available
         if (cacheInvalidationService != null) {

@@ -218,6 +218,43 @@ public class PortfolioServiceImpl implements PortfolioService {
         .orElse(null);
     }
 
+    @Override
+    public PortfolioModelV1 findByOwnerAndPublicId(String ownerId, UUID publicId) {
+        PortfolioDocument document = findOwnedDocumentByPublicId(ownerId, publicId);
+        return document == null ? null : portfolioMapper.toModel(document);
+    }
+
+    @Override
+    @Transactional
+    public boolean deleteByOwnerAndPublicId(String ownerId, UUID publicId) {
+        PortfolioDocument document = findOwnedDocumentByPublicId(ownerId, publicId);
+        if (document == null) {
+            return false;
+        }
+        refuseDemoTemplateWrite(document.getId());
+        portfolioDocumentRepository.delete(document);
+        return true;
+    }
+
+    private PortfolioDocument findOwnedDocumentByPublicId(String ownerId, UUID publicId) {
+        if (ownerId == null || ownerId.isBlank() || publicId == null) {
+            return null;
+        }
+        List<PortfolioDocument> owned = portfolioDocumentRepository.findByOwner(ownerId);
+        if (owned == null) {
+            return null;
+        }
+        for (PortfolioDocument doc : owned) {
+            if (doc == null || doc.getId() == null) {
+                continue;
+            }
+            if (publicId.equals(portfolioMapper.toPublicId(doc.getId()))) {
+                return doc;
+            }
+        }
+        return null;
+    }
+
     @Transactional
     public PortfolioModelV1 updateTradePortfolio(PortfolioModelV1 portfolioModel) {
         String owner = portfolioModel.getOwner();
@@ -930,11 +967,23 @@ public class PortfolioServiceImpl implements PortfolioService {
         }
         refuseDemoTemplateWrite(id);
 
+        UUID requestedPublicId = null;
+        try {
+            requestedPublicId = UUID.fromString(id);
+        } catch (IllegalArgumentException ignored) {
+            // Name or raw Mongo id — match those fields only.
+        }
+
         List<PortfolioDocument> portfolios = portfolioDocumentRepository.findByOwner(owner);
         for (PortfolioDocument portfolio : portfolios) {
-            if (id.equals(portfolio.getName()) || (portfolio.getId() != null && id.equals(portfolio.getId().toString()))) {
+            String rawId = portfolio.getId();
+            boolean rawMatch = id.equals(portfolio.getName()) || (rawId != null && id.equals(rawId));
+            boolean publicMatch = requestedPublicId != null
+                    && rawId != null
+                    && requestedPublicId.equals(portfolioMapper.toPublicId(rawId));
+            if (rawMatch || publicMatch) {
                 portfolioDocumentRepository.delete(portfolio);
-                log.info("Deleted portfolio with name/id: {} and owner: {}", id, owner);
+                log.info("Deleted portfolio with name/id: {} documentId={} owner: {}", id, rawId, owner);
                 return;
             }
         }
