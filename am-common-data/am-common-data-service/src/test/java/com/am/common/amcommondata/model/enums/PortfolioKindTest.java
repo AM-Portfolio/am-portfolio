@@ -2,6 +2,7 @@ package com.am.common.amcommondata.model.enums;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -18,6 +19,13 @@ class PortfolioKindTest {
         assertFalse(PortfolioKind.isRealBrokerBook(PortfolioKind.DEMO, BrokerType.ZERODHA));
         assertFalse(PortfolioKind.isRealBrokerBook(PortfolioKind.BASKET, BrokerType.ZERODHA));
         assertFalse(PortfolioKind.isRealBrokerBook(PortfolioKind.DELETED, BrokerType.ZERODHA));
+    }
+
+    @Test
+    void emailBrokerType_readsStoredMongoValue() {
+        assertEquals(BrokerType.EMAIL, BrokerType.valueOf("EMAIL"));
+        assertEquals(BrokerType.EMAIL, BrokerType.fromCode("email"));
+        assertTrue(PortfolioKind.isRealBrokerBook(PortfolioKind.BROKER, BrokerType.EMAIL));
     }
 
     @Test

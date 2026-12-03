@@ -29,16 +29,20 @@ import com.am.common.amcommondata.model.enums.PortfolioKind;
 import com.am.common.amcommondata.model.family.FamilyMember;
 import com.am.common.amcommondata.model.family.HoldingsPersona;
 import com.am.common.amcommondata.model.nps.NpsDocumentMeta;
+import com.am.common.amcommondata.repository.portfolio.PortfolioDocumentRepository;
 import com.am.common.amcommondata.service.PortfolioService;
 import com.portfolio.service.accounts.OverallXirrCalculator.Cashflow;
 import com.portfolio.service.cas.CasImportService;
 import com.portfolio.service.family.FamilyMemberService;
+import com.portfolio.service.nav.PortfolioBookNavResolver;
 import com.portfolio.service.nps.NpsImportService;
 
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class AccountsHubService {
 
     private static final long XIRR_CACHE_TTL_MS = 45_000L;
@@ -79,6 +83,8 @@ public class AccountsHubService {
     private final NpsImportService npsImportService;
     private final PortfolioService portfolioService;
     private final FamilyMemberService familyMemberService;
+    private final PortfolioBookNavResolver bookNavResolver;
+    private final PortfolioDocumentRepository portfolioDocumentRepository;
 
     /** Drop cached XIRR after CAS/NPS/portfolio mutations. */
     public static void invalidateXirrCache(String userId) {
@@ -158,8 +164,9 @@ public class AccountsHubService {
             if (p == null || isCdslAggregator(p)) {
                 continue;
             }
+            // Orphan soft-family stamps: heal to primary so money books stay visible.
             if (isOrphanFamilyTag(p.getFamilyMemberId(), activeFamilyIds)) {
-                continue;
+                healOrphanFamilyStamp(p);
             }
             rows.add(toPortfolioRow(p));
             // Include NPS books: scheme lines carry cost/NAV for persona XIRR.
@@ -192,7 +199,8 @@ public class AccountsHubService {
                 .filter(r -> r.getFamilyMemberId() == null || r.getFamilyMemberId().isBlank())
                 .filter(r -> !isPaperLike(r))
                 .filter(r -> !isNpsRow(r))
-                .filter(r -> r.getCurrent() != null && r.getCurrent() > 0)
+                .filter(r -> (r.getCurrent() != null && r.getCurrent() > 0)
+                        || (r.getAssetCount() != null && r.getAssetCount() > 0))
                 .count();
 
         List<PortfolioModelV1> primaryXirrBooks = xirrBooks.stream()
@@ -740,11 +748,32 @@ public class AccountsHubService {
                 .build();
     }
 
-    private static AccountsPortfolioRow toPortfolioRow(PortfolioModelV1 p) {
-        double stored = p.getTotalValue() != null ? p.getTotalValue() : 0.0;
-        double lines = sumCurrent(p);
-        // Prefer live line marks over stale stored portfolio.totalValue.
-        double current = lines > 0 ? lines : stored;
+    private void healOrphanFamilyStamp(PortfolioModelV1 p) {
+        if (p == null) {
+            return;
+        }
+        String orphanId = p.getFamilyMemberId();
+        p.setFamilyMemberId(null);
+        p.setFamilyMemberName(null);
+        if (p.getId() == null) {
+            return;
+        }
+        try {
+            portfolioDocumentRepository.findById(p.getId().toString()).ifPresent(doc -> {
+                doc.setFamilyMemberId(null);
+                doc.setFamilyMemberName(null);
+                portfolioDocumentRepository.save(doc);
+                log.info("Healed orphan familyMemberId={} on portfolioId={} owner={}",
+                        orphanId, p.getId(), p.getOwner());
+            });
+        } catch (Exception e) {
+            log.warn("Failed to persist orphan family heal portfolioId={}: {}",
+                    p.getId(), e.getMessage());
+        }
+    }
+
+    private AccountsPortfolioRow toPortfolioRow(PortfolioModelV1 p) {
+        double current = bookNavResolver.resolve(p);
         Double invested = p.getInvestmentAmount();
         if (invested == null) {
             invested = sumInvested(p);

@@ -381,18 +381,20 @@ public class PortfolioIntelligenceSnapshotFactory {
             String industry = resolveIndustry(eq, sec, sym, priceSourceHint);
             String marketCap = resolveMarketCap(eq, sec);
 
-            // Class SoT: productClass for ETF vs scheme MF; honor CAS for debt/NPS/cash/commodity.
+            // Class SoT: productClass wins for listed equity/ETF/MF; never trust producer debt on them.
             String product = HoldingInstrumentClassifier.productClass(
                     eq.getAssetClass(), sym, eq.getIsin(), priceSourceHint, holdingName);
             String fromProduct = HealthScoreEngine.fromProductClass(product);
             String fromCas = HealthScoreEngine.normalizeAssetClass(eq.getAssetClass());
             String equityClass;
-            if (HealthScoreEngine.ASSET_ETF.equals(fromProduct)) {
-                equityClass = HealthScoreEngine.ASSET_ETF;
-            } else if (HealthScoreEngine.ASSET_FIXED_INCOME.equals(fromCas)
-                    || HealthScoreEngine.ASSET_NPS.equals(fromCas)
+            if (HealthScoreEngine.ASSET_ETF.equals(fromProduct)
+                    || HealthScoreEngine.ASSET_MUTUAL_FUND.equals(fromProduct)
+                    || HealthScoreEngine.ASSET_EQUITY.equals(fromProduct)) {
+                equityClass = fromProduct;
+            } else if (HealthScoreEngine.ASSET_NPS.equals(fromCas)
                     || HealthScoreEngine.ASSET_CASH.equals(fromCas)
-                    || HealthScoreEngine.ASSET_COMMODITY.equals(fromCas)) {
+                    || HealthScoreEngine.ASSET_COMMODITY.equals(fromCas)
+                    || HealthScoreEngine.ASSET_FIXED_INCOME.equals(fromCas)) {
                 equityClass = fromCas;
             } else {
                 equityClass = fromProduct;
