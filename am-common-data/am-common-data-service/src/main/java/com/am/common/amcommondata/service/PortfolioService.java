@@ -10,6 +10,16 @@ import java.util.UUID;
 public interface PortfolioService {
     List<PortfolioModelV1> getPortfoliosByUserId(String userId);
     PortfolioModelV1 getPortfolioById(UUID id);
+
+    /**
+     * Resolve the book the UI shows. {@code publicId} may be the Mongo {@code _id}
+     * or the name-based UUID {@link com.am.common.amcommondata.mapper.PortfolioMapper}
+     * exposes when {@code _id} is not a UUID.
+     */
+    PortfolioModelV1 findByOwnerAndPublicId(String ownerId, UUID publicId);
+
+    boolean deleteByOwnerAndPublicId(String ownerId, UUID publicId);
+
     void deletePortfolioByIdAndOwner(String id, String owner);
     PortfolioModelV1 createPortfolio(PortfolioModelV1 portfolio);
     PortfolioModelV1 createBasketPortfolio(PortfolioModelV1 portfolio);

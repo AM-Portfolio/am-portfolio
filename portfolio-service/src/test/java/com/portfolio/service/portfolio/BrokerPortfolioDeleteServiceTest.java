@@ -98,9 +98,10 @@ class BrokerPortfolioDeleteServiceTest {
 
         when(portfolioService.getPortfolioById(portfolioId)).thenReturn(portfolio);
 
+        when(portfolioService.deleteByOwnerAndPublicId(ownerId, portfolioId)).thenReturn(true);
         service.deleteOwnedPortfolio(portfolioId.toString(), ownerId);
 
-        verify(portfolioService).deletePortfolioByIdAndOwner(portfolioId.toString(), ownerId);
+        verify(portfolioService).deleteByOwnerAndPublicId(ownerId, portfolioId);
         verify(holdingsRedisService).evictPortfolioHoldings(ownerId, portfolioId.toString());
         verify(summaryRedisService).evictPortfolioSummary(ownerId, portfolioId.toString());
         verify(holdingsRedisService).evictPortfolioHoldings(ownerId, name);
@@ -123,12 +124,32 @@ class BrokerPortfolioDeleteServiceTest {
                 ResponseStatusException.class,
                 () -> service.deleteOwnedPortfolio(portfolioId.toString(), "caller-owner"));
         assertEquals(403, ex.getStatusCode().value());
-        verify(portfolioService, never()).deletePortfolioByIdAndOwner(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        verify(portfolioService, never()).deleteByOwnerAndPublicId(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
         verify(deleteNotifier, never()).notifyDeleted(
                 org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void deleteOwnedPortfolio_publicIdOfNonUuidDocument_deletesViaOwnerScan() {
+        UUID publicId = UUID.nameUUIDFromBytes("507f1f77bcf86cd799439011".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String ownerId = "owner-1";
+        PortfolioModelV1 portfolio = new PortfolioModelV1();
+        portfolio.setId(publicId);
+        portfolio.setOwner(ownerId);
+        portfolio.setName("Upstox");
+
+        when(portfolioService.getPortfolioById(publicId)).thenReturn(null);
+        when(portfolioService.findByOwnerAndPublicId(ownerId, publicId)).thenReturn(portfolio);
+
+        when(portfolioService.deleteByOwnerAndPublicId(ownerId, publicId)).thenReturn(true);
+        service.deleteOwnedPortfolio(publicId.toString(), ownerId);
+
+        verify(portfolioService).deleteByOwnerAndPublicId(ownerId, publicId);
+        verify(deleteNotifier).notifyDeleted(
+                eq(ownerId), eq(publicId.toString()), eq("Upstox"), eq("PORTFOLIO_HTTP_DELETE"));
     }
 
     @Test
@@ -169,6 +190,7 @@ class BrokerPortfolioDeleteServiceTest {
         portfolio.setName(portfolioId.toString());
         when(portfolioService.getPortfolioById(portfolioId)).thenReturn(portfolio);
 
+        when(portfolioService.deleteByOwnerAndPublicId(ownerId, portfolioId)).thenReturn(true);
         service.deleteOwnedPortfolio(portfolioId.toString(), ownerId);
 
         verify(holdingsRedisService).evictPortfolioHoldings(ownerId, portfolioId.toString());
@@ -195,9 +217,10 @@ class BrokerPortfolioDeleteServiceTest {
         portfolio.setName("Book");
         when(portfolioService.getPortfolioById(portfolioId)).thenReturn(portfolio);
 
+        when(portfolioService.deleteByOwnerAndPublicId(ownerId, portfolioId)).thenReturn(true);
         noNotifier.deleteOwnedPortfolio(portfolioId.toString(), ownerId);
 
-        verify(portfolioService).deletePortfolioByIdAndOwner(portfolioId.toString(), ownerId);
+        verify(portfolioService).deleteByOwnerAndPublicId(ownerId, portfolioId);
         verify(deleteNotifier, never()).notifyDeleted(
                 org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.any(),
