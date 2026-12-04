@@ -35,7 +35,7 @@ public class StockPriceUpdateConsumerService {
     private final ObjectMapper objectMapper;
     private final StockPriceMongoService stockPriceMongoService;
     private final com.am.common.amcommondata.service.price.StockPriceHistoryMongoService stockPriceHistoryMongoService;
-    
+
     @Qualifier("historyWriterExecutor")
     private final Executor historyWriterExecutor;
 
@@ -52,20 +52,22 @@ public class StockPriceUpdateConsumerService {
     private static final int PRIOR_SESSION_CACHE_MAX = 64;
     private static final int REJECT_SAMPLE_LIMIT = 3;
 
-    private record CachedPrior(java.time.LocalDate date, long expiresAtMs) {}
+    private record CachedPrior(java.time.LocalDate date, long expiresAtMs) {
+    }
 
-    private final java.util.concurrent.ConcurrentHashMap<String, CachedPrior> priorSessionCache =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, CachedPrior> priorSessionCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     private java.time.LocalDate expectedPriorSession(ZonedDateTime quoteTimeIst) {
-        String key = quoteTimeIst.toLocalDate() + (PreviousCloseSession.sessionStarted(quoteTimeIst) ? "/live" : "/pre");
+        String key = quoteTimeIst.toLocalDate()
+                + (PreviousCloseSession.sessionStarted(quoteTimeIst) ? "/live" : "/pre");
         long now = System.currentTimeMillis();
         CachedPrior cached = priorSessionCache.get(key);
         if (cached != null && cached.expiresAtMs() > now) {
             return cached.date();
         }
-        com.portfolio.redis.session.CashSessionClock clock =
-                cashSessionClock != null ? cashSessionClock.getIfAvailable() : null;
+        com.portfolio.redis.session.CashSessionClock clock = cashSessionClock != null
+                ? cashSessionClock.getIfAvailable()
+                : null;
         java.time.LocalDate prior;
         try {
             prior = clock != null
@@ -123,8 +125,9 @@ public class StockPriceUpdateConsumerService {
     }
 
     private boolean isMarketHours() {
-        com.portfolio.redis.session.CashSessionClock clock =
-                cashSessionClock != null ? cashSessionClock.getIfAvailable() : null;
+        com.portfolio.redis.session.CashSessionClock clock = cashSessionClock != null
+                ? cashSessionClock.getIfAvailable()
+                : null;
         if (clock != null) {
             return clock.isCashOpen();
         }
@@ -132,9 +135,7 @@ public class StockPriceUpdateConsumerService {
                 ZonedDateTime.now(ZoneId.of("Asia/Kolkata")));
     }
 
-    @KafkaListener(topics = "${app.kafka.stock.topic:${app.kafka.stock.consumer.topic:am-stock-price-update}}",
-                  groupId = "${app.kafka.stock.consumer.id:am-stock-group.v2}",
-                  containerFactory = "stockPriceBatchKafkaListenerContainerFactory")
+    @KafkaListener(topics = "${app.kafka.stock.topic:${app.kafka.stock.consumer.topic:am-stock-price-update}}", groupId = "${app.kafka.stock.consumer.id:am-stock-group.v2}", containerFactory = "stockPriceBatchKafkaListenerContainerFactory")
     public void consumeBatch(List<String> messages, Acknowledgment acknowledgment) {
         if (messages == null || messages.isEmpty()) {
             if (acknowledgment != null) {
@@ -171,12 +172,12 @@ public class StockPriceUpdateConsumerService {
                         if (sym == null || sym.isBlank()) {
                             continue;
                         }
-                        ZonedDateTime quoteTime =
-                                PreviousCloseSession.quoteTimeIst(sd.getTime(), event.getTimestamp(), nowIst);
+                        ZonedDateTime quoteTime = PreviousCloseSession.quoteTimeIst(sd.getTime(), event.getTimestamp(),
+                                nowIst);
                         PreviousCloseSession.Verdict verdict = previousCloseVerdict(sd, quoteTime);
                         if (isAudited(sym)) {
                             log.info("[PriceAudit] symbol={} lastPrice={} previousClose={} previousCloseDate={} "
-                                            + "quoteTimeIst={} verdict={} change={} changePercent={}",
+                                    + "quoteTimeIst={} verdict={} change={} changePercent={}",
                                     sym, sd.getLastPrice(), sd.getPreviousClose(), sd.getPreviousCloseDate(),
                                     quoteTime, verdict, sd.getChange(), sd.getChangePercent());
                         }
@@ -236,8 +237,8 @@ public class StockPriceUpdateConsumerService {
                     log.warn("[PrevClose] rejected previousClose (date mismatch) count={} samples={}",
                             prevRejected, rejectedSamples);
                 }
-                log.info("[LivePrice] Batch processed msgs={} uniqueSymbols={} redisOk={} parseErrors={} "
-                                + "prevVerified={} prevUnverified={} prevRejected={}",
+                log.debug("[LivePrice] Batch processed msgs={} uniqueSymbols={} redisOk={} parseErrors={} "
+                        + "prevVerified={} prevUnverified={} prevRejected={}",
                         messages.size(), docs.size(), redisOk, parseErrors,
                         prevVerified, prevUnverified, prevRejected);
             }
@@ -254,8 +255,7 @@ public class StockPriceUpdateConsumerService {
     }
 
     private boolean cacheTicksInRedis(List<StockPriceDocument> docs) {
-        PortfolioMarketDataRedisService redis =
-                marketDataRedis != null ? marketDataRedis.getIfAvailable() : null;
+        PortfolioMarketDataRedisService redis = marketDataRedis != null ? marketDataRedis.getIfAvailable() : null;
         if (docs == null || docs.isEmpty()) {
             return false;
         }
@@ -286,9 +286,11 @@ public class StockPriceUpdateConsumerService {
                 log.warn("[LivePrice] Redis quote warm failed: {}", e.getMessage());
             }
         }
-        // Always refresh in-pod L1 cache so holdings/overview see fresh ticks even if Redis is degraded
-        com.portfolio.marketdata.service.MarketDataService mdService =
-                marketDataService != null ? marketDataService.getIfAvailable() : null;
+        // Always refresh in-pod L1 cache so holdings/overview see fresh ticks even if
+        // Redis is degraded
+        com.portfolio.marketdata.service.MarketDataService mdService = marketDataService != null
+                ? marketDataService.getIfAvailable()
+                : null;
         if (mdService != null) {
             mdService.refreshLocalCache(batch);
             log.debug("[L1Sync] Refreshed L1 cache for {} symbols", batch.size());

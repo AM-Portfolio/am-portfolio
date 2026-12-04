@@ -516,7 +516,7 @@ class AccountsHubServiceTest {
         when(casImportService.accountsForOwnerAllPersonas("u1")).thenReturn(List.of());
         when(casImportService.latestMeta("u1")).thenReturn(Optional.empty());
         when(npsImportService.listMetasForOwner("u1")).thenReturn(List.of());
-        when(npsImportService.latestMeta("u1")).thenReturn(Optional.empty());
+        lenient().when(npsImportService.latestMeta("u1")).thenReturn(Optional.empty());
         when(familyMemberService.listForOwner("u1")).thenReturn(List.of());
         UUID orphanId = UUID.randomUUID();
         when(portfolioService.getPortfoliosByUserId("u1")).thenReturn(List.of(

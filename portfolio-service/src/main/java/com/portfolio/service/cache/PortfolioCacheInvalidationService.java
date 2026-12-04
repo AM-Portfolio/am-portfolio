@@ -25,10 +25,14 @@ import com.portfolio.service.portfolio.PortfolioSummaryMongoService;
 @Service
 public class PortfolioCacheInvalidationService {
 
+    @Nullable
     private final PortfolioSummaryRedisService summaryRedisService;
+    @Nullable
     private final PortfolioHoldingsRedisService holdingsRedisService;
     private final PortfolioHoldingsService holdingsService;
+    @Nullable
     private final PortfolioIntelligenceRedisService intelligenceRedisService;
+    @Nullable
     private final PortfolioHeatmapRedisService heatmapRedisService;
     private final PortfolioSummaryMongoService summaryMongoService;
 
@@ -39,11 +43,11 @@ public class PortfolioCacheInvalidationService {
     private final CacheManager cacheManager;
 
     public PortfolioCacheInvalidationService(
-            PortfolioSummaryRedisService summaryRedisService,
-            PortfolioHoldingsRedisService holdingsRedisService,
+            @Autowired(required = false) PortfolioSummaryRedisService summaryRedisService,
+            @Autowired(required = false) PortfolioHoldingsRedisService holdingsRedisService,
             PortfolioHoldingsService holdingsService,
-            PortfolioIntelligenceRedisService intelligenceRedisService,
-            PortfolioHeatmapRedisService heatmapRedisService,
+            @Autowired(required = false) PortfolioIntelligenceRedisService intelligenceRedisService,
+            @Autowired(required = false) PortfolioHeatmapRedisService heatmapRedisService,
             PortfolioSummaryMongoService summaryMongoService,
             @Autowired(required = false) PortfolioIntelligenceHistoryRedisService intelligenceHistoryRedisService,
             @Autowired(required = false) CacheManager cacheManager) {
@@ -72,25 +76,29 @@ public class PortfolioCacheInvalidationService {
         int evictedCaches = 0;
 
         try {
-            summaryRedisService.evictPortfolioSummary(owner, portfolioId);
-            holdingsRedisService.evictPortfolioHoldings(owner, portfolioId);
+            if (summaryRedisService != null)
+                summaryRedisService.evictPortfolioSummary(owner, portfolioId);
+            if (holdingsRedisService != null)
+                holdingsRedisService.evictPortfolioHoldings(owner, portfolioId);
             evictedCaches++;
 
             if (name != null && !name.isBlank() && !name.equals(portfolioId)) {
-                summaryRedisService.evictPortfolioSummary(owner, name);
-                holdingsRedisService.evictPortfolioHoldings(owner, name);
+                if (summaryRedisService != null)
+                    summaryRedisService.evictPortfolioSummary(owner, name);
+                if (holdingsRedisService != null)
+                    holdingsRedisService.evictPortfolioHoldings(owner, name);
             }
 
-            // Household + you (already included inside summary/holdings evict helpers for "all"/"all:you"
-            // when portfolioId is the book id). Explicit persona key for family member.
             if (familyMemberId != null && !familyMemberId.isBlank()) {
                 String personaKey = "all:" + familyMemberId;
-                summaryRedisService.evictPortfolioSummary(owner, personaKey);
-                holdingsRedisService.evictPortfolioHoldings(owner, personaKey);
+                if (summaryRedisService != null)
+                    summaryRedisService.evictPortfolioSummary(owner, personaKey);
+                if (holdingsRedisService != null)
+                    holdingsRedisService.evictPortfolioHoldings(owner, personaKey);
                 log.debug("[CacheInvalidation] Evicted family member persona key: {}", personaKey);
             }
-        } catch (Exception e) {
-            log.error("[CacheInvalidation] Redis summary/holdings eviction failed", e);
+        } catch (Throwable e) {
+            log.warn("[CacheInvalidation] Redis summary/holdings eviction failed: {}", e.getMessage());
         }
 
         try {
@@ -100,19 +108,23 @@ public class PortfolioCacheInvalidationService {
             log.error("[CacheInvalidation] Paint cache eviction failed", e);
         }
 
-        try {
-            heatmapRedisService.evictForUser(owner);
-            evictedCaches++;
-        } catch (Exception e) {
-            log.error("[CacheInvalidation] Heatmap eviction failed", e);
+        if (heatmapRedisService != null) {
+            try {
+                heatmapRedisService.evictForUser(owner);
+                evictedCaches++;
+            } catch (Throwable e) {
+                log.warn("[CacheInvalidation] Heatmap eviction failed: {}", e.getMessage());
+            }
         }
 
-        try {
-            intelligenceRedisService.evict(portfolioId);
-            intelligenceRedisService.evictAggregateForUser(owner);
-            evictedCaches++;
-        } catch (Exception e) {
-            log.error("[CacheInvalidation] Intelligence eviction failed", e);
+        if (intelligenceRedisService != null) {
+            try {
+                intelligenceRedisService.evict(portfolioId);
+                intelligenceRedisService.evictAggregateForUser(owner);
+                evictedCaches++;
+            } catch (Throwable e) {
+                log.warn("[CacheInvalidation] Intelligence eviction failed: {}", e.getMessage());
+            }
         }
 
         if (intelligenceHistoryRedisService != null) {

@@ -48,6 +48,7 @@ class NewUserPortfolioFallbackServiceTest {
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(service, "demoPortfolioId", TEMPLATE_ID);
+        ReflectionTestUtils.setField(service, "redisKeyPrefix", "portfolio:");
         lenient().when(portfolioSummaryRedis.getIfAvailable()).thenReturn(null);
         lenient().when(cashSessionClock.getIfAvailable()).thenReturn(null);
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
@@ -163,7 +164,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .build();
 
         when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(Collections.emptyList());
-        when(valueOperations.get("demo:personal:" + USER)).thenReturn(personalId.toString());
+        when(valueOperations.get("portfolio:demo:personal:" + USER)).thenReturn(personalId.toString());
         when(portfolioService.getPortfolioById(personalId)).thenReturn(deleted);
         when(portfolioService.getPortfolioById(TEMPLATE_UUID)).thenReturn(template);
         when(portfolioService.restoreSoftDeletedAsDemo(eq(personalId.toString()), eq(USER), any()))
@@ -201,7 +202,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .build();
 
         when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(List.of(paper));
-        when(valueOperations.get("demo:personal:" + USER)).thenReturn(paperId.toString());
+        when(valueOperations.get("portfolio:demo:personal:" + USER)).thenReturn(paperId.toString());
         when(portfolioService.getPortfolioById(paperId)).thenReturn(paper);
         when(portfolioService.getPortfolioById(TEMPLATE_UUID)).thenReturn(template);
         when(portfolioService.createPortfolio(any())).thenReturn(cloned);
@@ -211,7 +212,7 @@ class NewUserPortfolioFallbackServiceTest {
         assertThat(demo).isNotNull();
         assertThat(demo.getId()).isEqualTo(clonedId);
         verify(portfolioService, never()).restoreSoftDeletedAsDemo(any(), any(), any());
-        verify(redisTemplate).delete("demo:personal:" + USER);
+        verify(redisTemplate).delete("portfolio:demo:personal:" + USER);
         verify(portfolioService).createPortfolio(any());
     }
 
@@ -225,7 +226,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .build();
 
         when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(Collections.emptyList());
-        when(valueOperations.get("demo:personal:" + USER)).thenReturn(personalId.toString());
+        when(valueOperations.get("portfolio:demo:personal:" + USER)).thenReturn(personalId.toString());
         when(portfolioService.getPortfolioById(personalId)).thenReturn(activeDemo);
 
         PortfolioModelV1 demo = service.ensurePersonalDemoLifecycle(USER);

@@ -469,7 +469,7 @@ class PortfolioOverviewServiceTest {
         PortfolioSummaryV1 staleLive = PortfolioSummaryV1.builder()
                 .currentValue(11_000_000.0)
                 .priceFreshness("LIVE")
-                .lastUpdated(LocalDateTime.now(ZoneId.of("Asia/Kolkata")).minusSeconds(120))
+                .lastUpdated(LocalDateTime.now(ZoneId.of("Asia/Kolkata")).minusSeconds(400))
                 .build();
         com.portfolio.model.portfolio.PortfolioHoldings liveHoldings =
                 com.portfolio.model.portfolio.PortfolioHoldings.builder()
@@ -497,6 +497,59 @@ class PortfolioOverviewServiceTest {
         assertEquals(13_064_277.09, result.getCurrentValue(), 0.01);
         verify(portfolioHoldingsService, atLeastOnce())
                 .getPortfolioHoldings(userId, TimeInterval.ONE_DAY, true);
+    }
+
+    @Test
+    void overviewPortfolio_cashOpen_swrWithin300s_returnsCachedWithoutBlocking() {
+        String userId = "user-swr";
+        PortfolioSummaryV1 swrLive = PortfolioSummaryV1.builder()
+                .currentValue(11_500_000.0)
+                .priceFreshness("LIVE")
+                .lastUpdated(LocalDateTime.now(ZoneId.of("Asia/Kolkata")).minusSeconds(120))
+                .build();
+        when(portfolioSummaryRedisService.getLatestSummary(userId, TimeInterval.ONE_DAY))
+                .thenReturn(Optional.of(swrLive));
+        lenient().when(flowLogger.start(anyString(), any())).thenReturn(mock(FlowSpan.class));
+
+        PortfolioSummaryV1 result = portfolioOverviewService.overviewPortfolio(userId, TimeInterval.ONE_DAY);
+
+        assertEquals(11_500_000.0, result.getCurrentValue(), 0.01);
+    }
+
+    @Test
+    void overviewPortfolio_householdPersona_preservesPersonaOnStaleReprice() {
+        String userId = "user-hh";
+        PortfolioSummaryV1 stale = PortfolioSummaryV1.builder()
+                .currentValue(5_000_000.0)
+                .priceFreshness("LIVE")
+                .lastUpdated(LocalDateTime.now(ZoneId.of("Asia/Kolkata")).minusSeconds(400))
+                .build();
+        com.portfolio.model.portfolio.PortfolioHoldings hhHoldings =
+                com.portfolio.model.portfolio.PortfolioHoldings.builder()
+                        .equityHoldings(List.of(
+                                com.portfolio.model.portfolio.EquityHoldings.builder()
+                                        .symbol("TCS")
+                                        .currentValue(6_200_000.0)
+                                        .investmentCost(5_000_000.0)
+                                        .build()))
+                        .priceFreshness("LIVE")
+                        .build();
+        when(portfolioSummaryRedisService.getLatestSummary(userId, TimeInterval.ONE_DAY, "all:household"))
+                .thenReturn(Optional.of(stale));
+        when(portfolioHoldingsService.getPortfolioHoldings(userId, TimeInterval.ONE_DAY, true, "household"))
+                .thenReturn(hhHoldings);
+        when(portfolioCalculator.calculateSummary(anyList(), anyDouble()))
+                .thenReturn(PortfolioSummaryV1.builder()
+                        .currentValue(6_200_000.0)
+                        .investmentValue(5_000_000.0)
+                        .build());
+        lenient().when(flowLogger.start(anyString(), any())).thenReturn(mock(FlowSpan.class));
+
+        PortfolioSummaryV1 result = portfolioOverviewService.overviewPortfolio(
+                userId, "all:household", TimeInterval.ONE_DAY);
+
+        assertEquals(6_200_000.0, result.getCurrentValue(), 0.01);
+        verify(portfolioHoldingsService).getPortfolioHoldings(userId, TimeInterval.ONE_DAY, true, "household");
     }
 
     @Test

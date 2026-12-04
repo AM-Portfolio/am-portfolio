@@ -22,7 +22,8 @@ import java.util.stream.Collectors;
 /**
  * Synchronous broker-portfolio ops for HTTP + internal Trade callers:
  * ownership checks, delete (Mongo + caches + Kafka), and owner ID listing.
- * IDs come only from the caller (path / JWT / query); no hardcoded portfolio or user ids.
+ * IDs come only from the caller (path / JWT / query); no hardcoded portfolio or
+ * user ids.
  */
 @Service
 @Slf4j
@@ -31,8 +32,11 @@ public class BrokerPortfolioDeleteService {
     private static final String DELETE_SOURCE = "PORTFOLIO_HTTP_DELETE";
 
     private final PortfolioService portfolioService;
+    @Nullable
     private final PortfolioHoldingsRedisService holdingsRedisService;
+    @Nullable
     private final PortfolioSummaryRedisService summaryRedisService;
+    @Nullable
     private final PortfolioIntelligenceRedisService intelligenceRedisService;
     @Nullable
     private final PortfolioDeleteNotifier deleteNotifier;
@@ -41,9 +45,9 @@ public class BrokerPortfolioDeleteService {
 
     public BrokerPortfolioDeleteService(
             PortfolioService portfolioService,
-            PortfolioHoldingsRedisService holdingsRedisService,
-            PortfolioSummaryRedisService summaryRedisService,
-            PortfolioIntelligenceRedisService intelligenceRedisService,
+            @Autowired(required = false) PortfolioHoldingsRedisService holdingsRedisService,
+            @Autowired(required = false) PortfolioSummaryRedisService summaryRedisService,
+            @Autowired(required = false) PortfolioIntelligenceRedisService intelligenceRedisService,
             @Autowired(required = false) PortfolioDeleteNotifier deleteNotifier,
             @Autowired(required = false) com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService) {
         this.portfolioService = portfolioService;
@@ -55,7 +59,8 @@ public class BrokerPortfolioDeleteService {
     }
 
     /**
-     * Portfolio UUIDs owned by {@code ownerId} — used by internal reconcile / orphan guards.
+     * Portfolio UUIDs owned by {@code ownerId} — used by internal reconcile /
+     * orphan guards.
      */
     public List<String> listPortfolioIdsForOwner(String ownerId) {
         if (ownerId == null || ownerId.isBlank()) {
@@ -138,31 +143,39 @@ public class BrokerPortfolioDeleteService {
         if (cacheInvalidationService != null) {
             cacheInvalidationService.invalidateAfterBookDelete(ownerId, idStr, name, familyMemberId);
         } else {
-            // Fallback to old eviction (partial)
-            holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
-            summaryRedisService.evictPortfolioSummary(ownerId, idStr);
+            if (holdingsRedisService != null)
+                holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
+            if (summaryRedisService != null)
+                summaryRedisService.evictPortfolioSummary(ownerId, idStr);
             if (name != null && !name.isBlank() && !name.equals(idStr)) {
-                holdingsRedisService.evictPortfolioHoldings(ownerId, name);
-                summaryRedisService.evictPortfolioSummary(ownerId, name);
+                if (holdingsRedisService != null)
+                    holdingsRedisService.evictPortfolioHoldings(ownerId, name);
+                if (summaryRedisService != null)
+                    summaryRedisService.evictPortfolioSummary(ownerId, name);
             }
-            intelligenceRedisService.evict(idStr);
-            intelligenceRedisService.evictAggregateForUser(ownerId);
+            if (intelligenceRedisService != null) {
+                intelligenceRedisService.evict(idStr);
+                intelligenceRedisService.evictAggregateForUser(ownerId);
+            }
         }
 
         if (deleteNotifier != null) {
             deleteNotifier.notifyDeleted(ownerId, idStr, name, DELETE_SOURCE);
         } else {
-            log.warn("PortfolioDeleteNotifier unavailable — Mongo deleted but outbound DELETE not published portfolioId={}",
+            log.warn(
+                    "PortfolioDeleteNotifier unavailable — Mongo deleted but outbound DELETE not published portfolioId={}",
                     idStr);
         }
 
-        log.info("Broker portfolio deleted portfolioId={} ownerId={} name={} (complete eviction={})", 
+        log.info("Broker portfolio deleted portfolioId={} ownerId={} name={} (complete eviction={})",
                 idStr, ownerId, name, cacheInvalidationService != null);
     }
 
     /**
-     * Same as {@link #deleteOwnedPortfolio} but accepts Mongo string ids (UUID or ObjectId).
-     * Used when cascading soft-family deletes where books were created from document fan-out.
+     * Same as {@link #deleteOwnedPortfolio} but accepts Mongo string ids (UUID or
+     * ObjectId).
+     * Used when cascading soft-family deletes where books were created from
+     * document fan-out.
      */
     public void deleteOwnedPortfolioByDocumentId(String portfolioId, String ownerId) {
         if (ownerId == null || ownerId.isBlank()) {
@@ -211,25 +224,31 @@ public class BrokerPortfolioDeleteService {
         if (cacheInvalidationService != null) {
             cacheInvalidationService.invalidateAfterBookDelete(ownerId, idStr, name, familyMemberId);
         } else {
-            // Fallback to old eviction (partial)
-            holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
-            summaryRedisService.evictPortfolioSummary(ownerId, idStr);
+            if (holdingsRedisService != null)
+                holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
+            if (summaryRedisService != null)
+                summaryRedisService.evictPortfolioSummary(ownerId, idStr);
             if (name != null && !name.isBlank() && !name.equals(idStr)) {
-                holdingsRedisService.evictPortfolioHoldings(ownerId, name);
-                summaryRedisService.evictPortfolioSummary(ownerId, name);
+                if (holdingsRedisService != null)
+                    holdingsRedisService.evictPortfolioHoldings(ownerId, name);
+                if (summaryRedisService != null)
+                    summaryRedisService.evictPortfolioSummary(ownerId, name);
             }
-            intelligenceRedisService.evict(idStr);
-            intelligenceRedisService.evictAggregateForUser(ownerId);
+            if (intelligenceRedisService != null) {
+                intelligenceRedisService.evict(idStr);
+                intelligenceRedisService.evictAggregateForUser(ownerId);
+            }
         }
 
         if (deleteNotifier != null) {
             deleteNotifier.notifyDeleted(ownerId, idStr, name, DELETE_SOURCE);
         } else {
-            log.warn("PortfolioDeleteNotifier unavailable — Mongo deleted but outbound DELETE not published portfolioId={}",
+            log.warn(
+                    "PortfolioDeleteNotifier unavailable — Mongo deleted but outbound DELETE not published portfolioId={}",
                     idStr);
         }
 
-        log.info("Broker portfolio deleted (document id) portfolioId={} ownerId={} name={} (complete eviction={})", 
+        log.info("Broker portfolio deleted (document id) portfolioId={} ownerId={} name={} (complete eviction={})",
                 idStr, ownerId, name, cacheInvalidationService != null);
     }
 }

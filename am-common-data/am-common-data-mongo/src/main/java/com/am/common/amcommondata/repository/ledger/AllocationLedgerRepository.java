@@ -14,6 +14,9 @@ public interface AllocationLedgerRepository extends MongoRepository<AllocationLe
     List<AllocationLedgerEntry> findByBasketIdAndStatus(String basketId, AllocationLedgerStatus status);
     
     List<AllocationLedgerEntry> findByBrokerPortfolioIdAndIsinAndStatus(String brokerPortfolioId, String isin, AllocationLedgerStatus status);
+
+    List<AllocationLedgerEntry> findByBrokerPortfolioIdInAndStatus(
+            java.util.Collection<String> brokerPortfolioIds, AllocationLedgerStatus status);
     
     @Aggregation(pipeline = {
         "{ '$match': { 'brokerPortfolioId': ?0, 'isin': ?1, 'status': 'ACTIVE' } }",

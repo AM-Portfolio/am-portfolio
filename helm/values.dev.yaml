@@ -2,7 +2,6 @@
 # Registers am-portfolio on https://am-dev.asrax.in/portfolio/* via Traefik.
 environment: dev
 
-
 # Dev Vault secret paths — key mappings are in vault-mappings.yaml
 vault:
   secretPaths:
@@ -12,8 +11,6 @@ vault:
       path: apps/data/dev/services/am-auth
     infra:
       path: apps/data/dev/infra/postgres
-    portfolio:
-      path: apps/data/dev/services/am-portfolio
     parser:
       path: apps/data/dev/services/am-parser
     market:
@@ -73,6 +70,7 @@ env:
   # HistoryJob + chart caches need Redis; application.yml defaults these to false.
   REDIS_CACHE_ENABLED: "true"
   PORTFOLIO_REDIS_ENABLED: "true"
+  REDIS_KEY_PREFIX: "am-portfolio-dev:"
   KAFKA_ENABLED: "true"
   # Env list replaces am.security.public-paths defaults — keep Trade S2S paths.
   AM_SECURITY_PUBLIC_PATHS_0: "/actuator/**"
@@ -95,8 +93,8 @@ env:
 
 resources:
   limits:
-    cpu: 1000m
-    memory: 1024Mi
+    cpu: 1500m
+    memory: 1536Mi
   requests:
-    cpu: 100m
-    memory: 256Mi
+    cpu: 500m
+    memory: 512Mi

@@ -24,6 +24,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -32,13 +33,19 @@ import java.util.stream.Collectors;
 /**
  * Per-user Demo Account provisioner.
  *
- * <p>The configured {@code app.demo.portfolio-id} is a read-only template. Eligible users
- * get a personal {@link PortfolioKind#DEMO} clone they own, so intel/heatmap ownership
+ * <p>
+ * The configured {@code app.demo.portfolio-id} is a read-only template.
+ * Eligible users
+ * get a personal {@link PortfolioKind#DEMO} clone they own, so intel/heatmap
+ * ownership
  * checks succeed and edits stay isolated.
  *
- * <p>Eligibility = no real broker book ({@link PortfolioKind#isRealBrokerBook}).
- * Paper and baskets never hide Demo. When a real broker appears, personal DEMO is
- * soft-deleted (id remembered in Redis); when the last real broker is removed, Demo is
+ * <p>
+ * Eligibility = no real broker book ({@link PortfolioKind#isRealBrokerBook}).
+ * Paper and baskets never hide Demo. When a real broker appears, personal DEMO
+ * is
+ * soft-deleted (id remembered in Redis); when the last real broker is removed,
+ * Demo is
  * restored to the same id when possible, otherwise re-cloned from the template.
  */
 @Service
@@ -46,7 +53,7 @@ import java.util.stream.Collectors;
 @Slf4j
 public class NewUserPortfolioFallbackService {
 
-    @Value("${REDIS_KEY_PREFIX:}")
+    @Value("${REDIS_KEY_PREFIX:portfolio:}")
     private String redisKeyPrefix;
 
     private String dismissedKey(String userId) {
@@ -58,15 +65,14 @@ public class NewUserPortfolioFallbackService {
     }
 
     private String demoKeyRoot(String suffix) {
-        if (redisKeyPrefix == null || redisKeyPrefix.isBlank()) {
-            return suffix;
-        }
-        return redisKeyPrefix + suffix;
+        String p = (redisKeyPrefix == null || redisKeyPrefix.isBlank()) ? "portfolio:" : redisKeyPrefix;
+        return p + suffix;
     }
 
     private static final String DEMO_DISPLAY_NAME = "Demo Portfolio";
 
     private final PortfolioService portfolioService;
+    @org.springframework.lang.Nullable
     private final StringRedisTemplate redisTemplate;
     private final ObjectProvider<PortfolioSummaryRedisService> portfolioSummaryRedis;
     private final ObjectProvider<CashSessionClock> cashSessionClock;
@@ -81,9 +87,13 @@ public class NewUserPortfolioFallbackService {
      * Resolved owner/portfolio IDs for dashboard reads.
      * Personal DEMO keeps {@code userId} as owner (no shared-template remap).
      */
-    public record DemoResolution(String userId, String portfolioId) {}
+    public record DemoResolution(String userId, String portfolioId) {
+    }
 
-    /** Lightweight list row for {@code GET /list} (keeps API DTO mapping out of the controller). */
+    /**
+     * Lightweight list row for {@code GET /list} (keeps API DTO mapping out of the
+     * controller).
+     */
     public record BasicPortfolioRow(
             String portfolioId,
             String portfolioName,
@@ -95,7 +105,8 @@ public class NewUserPortfolioFallbackService {
             Double totalValue,
             boolean hasHoldings,
             String familyMemberId,
-            String familyMemberName) {}
+            String familyMemberName) {
+    }
 
     public DemoResolution resolveRequest(String userId, String portfolioId) {
         if (!isConfigured() || userId == null || userId.isBlank()) {
@@ -117,27 +128,76 @@ public class NewUserPortfolioFallbackService {
         return new DemoResolution(userId, portfolioId);
     }
 
+    private static final long LIST_L1_TTL_MS = 30_000L;
+
+    private record ListCacheEntry(List<BasicPortfolioRow> rows, long expiresAtMs) {
+    }
+
+    private record DemoLifecycleEntry(PortfolioModelV1 demo, long expiresAtMs) {
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<String, ListCacheEntry> listL1Cache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, DemoLifecycleEntry> demoL1Cache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public void evictListCache(String userId) {
+        if (userId != null && !userId.isBlank()) {
+            listL1Cache.remove(userId);
+            demoL1Cache.remove(userId);
+        }
+    }
+
     public List<BasicPortfolioRow> listBasicPortfolios(String userId) {
+        if (userId != null) {
+            ListCacheEntry cached = listL1Cache.get(userId);
+            if (cached != null && cached.expiresAtMs() > System.currentTimeMillis()) {
+                return cached.rows();
+            }
+        }
         ensurePersonalDemoLifecycle(userId);
         List<PortfolioModelV1> portfolios = portfolioService.getPortfoliosByUserId(userId);
         if (portfolios == null) {
             portfolios = Collections.emptyList();
         }
 
+        // Batch fetch sticky NAVs in one Redis MGET instead of 2*N sequential GETs.
+        Map<String, PortfolioSummaryV1> stickyMap = new java.util.HashMap<>();
+        PortfolioSummaryRedisService redis = portfolioSummaryRedis.getIfAvailable();
+        if (redis != null && userId != null && !userId.isBlank()) {
+            List<String> ids = portfolios.stream()
+                    .filter(p -> p != null && p.getId() != null)
+                    .map(p -> p.getId().toString())
+                    .distinct()
+                    .toList();
+            if (!ids.isEmpty()) {
+                stickyMap.putAll(redis.getLatestSummariesBatch(userId, TimeInterval.OVERALL, ids));
+                List<String> missing = ids.stream().filter(id -> !stickyMap.containsKey(id)).toList();
+                if (!missing.isEmpty()) {
+                    stickyMap.putAll(redis.getLatestSummariesBatch(userId, TimeInterval.ONE_DAY, missing));
+                }
+            }
+        }
+        boolean cashOpen = !stickyMap.isEmpty() && isCashOpen();
+
         boolean hideCdsl = hasRealBrokerBook(portfolios);
-        return portfolios.stream()
+        List<BasicPortfolioRow> rows = portfolios.stream()
                 .filter(portfolio -> portfolio != null)
                 .filter(portfolio -> !hideCdsl || !isCdslListRow(portfolio))
-                .map(this::toBasicRow)
+                .map(p -> toBasicRow(p, stickyMap, cashOpen))
                 .collect(Collectors.toList());
+        if (userId != null && !rows.isEmpty()) {
+            listL1Cache.put(userId, new ListCacheEntry(rows, System.currentTimeMillis() + LIST_L1_TTL_MS));
+        }
+        return rows;
     }
 
-    private BasicPortfolioRow toBasicRow(PortfolioModelV1 portfolio) {
+    private BasicPortfolioRow toBasicRow(
+            PortfolioModelV1 portfolio, Map<String, PortfolioSummaryV1> stickyMap, boolean cashOpen) {
         boolean demo = PortfolioKind.isDemo(portfolio.getPortfolioKind());
         String kind = portfolio.getPortfolioKind() != null
                 ? portfolio.getPortfolioKind().name()
                 : (portfolio.getSourcePortfolioId() != null && !portfolio.getSourcePortfolioId().isBlank()
-                        ? "BASKET" : "BROKER");
+                        ? "BASKET"
+                        : "BROKER");
         String broker = portfolio.getBrokerType() != null ? portfolio.getBrokerType().name() : null;
         Integer assets = portfolio.getAssetCount();
         if (assets == null) {
@@ -146,10 +206,14 @@ public class NewUserPortfolioFallbackService {
         double lines = sumCurrent(portfolio);
         // Avoid ternary unboxing NPE when document totalValue is null.
         Double totalValue = lines > 0 ? Double.valueOf(lines) : portfolio.getTotalValue();
-        // Prefer sticky summary NAV when warm so list matches Dashboard/Portfolio summary.
-        Double sticky = stickySummaryNav(portfolio);
-        if (sticky != null) {
-            totalValue = sticky;
+        // Prefer sticky summary NAV when warm so list matches Dashboard/Portfolio
+        // summary.
+        if (portfolio.getId() != null && stickyMap != null) {
+            PortfolioSummaryV1 s = stickyMap.get(portfolio.getId().toString());
+            if (s != null && s.getCurrentValue() != null && s.getCurrentValue() > 0
+                    && (!cashOpen || isLiveSummaryFresh(s))) {
+                totalValue = s.getCurrentValue();
+            }
         }
         boolean hasHoldings = demo
                 || (assets != null && assets > 0)
@@ -230,10 +294,10 @@ public class NewUserPortfolioFallbackService {
         if (summary == null || summary.getLastUpdated() == null) {
             return false;
         }
-        if (summary.getPriceFreshness() == null || !"LIVE".equalsIgnoreCase(summary.getPriceFreshness())) {
+        if (summary.getCurrentValue() == null || summary.getCurrentValue() <= 0) {
             return false;
         }
-        int ttl = summaryCashHoursTtlSeconds > 0 ? summaryCashHoursTtlSeconds : 90;
+        int ttl = Math.max(summaryCashHoursTtlSeconds, 300);
         long age = ageSeconds(summary.getLastUpdated());
         return age >= 0 && age <= ttl;
     }
@@ -318,14 +382,16 @@ public class NewUserPortfolioFallbackService {
 
     /**
      * Returns the user's personal DEMO when eligible (creates on first need).
-     * {@code realPortfolios} is ignored for eligibility; kept for call-site compatibility.
+     * {@code realPortfolios} is ignored for eligibility; kept for call-site
+     * compatibility.
      */
     public PortfolioModelV1 getDemoPortfolioForNewUser(String userId, List<?> realPortfolios) {
         return ensurePersonalDemoLifecycle(userId);
     }
 
     /**
-     * Returns the personal DEMO model when {@code portfolioId} addresses it (or the legacy
+     * Returns the personal DEMO model when {@code portfolioId} addresses it (or the
+     * legacy
      * shared template id) and the user is still eligible.
      */
     public PortfolioModelV1 getDemoModelIfEligible(String userId, String portfolioId, List<?> realPortfolios) {
@@ -345,16 +411,24 @@ public class NewUserPortfolioFallbackService {
      * Demo visibility is driven by real-broker eligibility only.
      */
     public void dismissForUser(String userId) {
+        demoL1Cache.remove(userId);
+        listL1Cache.remove(userId);
+        if (redisTemplate == null) {
+            return;
+        }
         String key = dismissedKey(userId);
         try {
             Boolean removed = redisTemplate.delete(key);
             log.info("[DemoPortfolio] Cleared legacy dismiss flag for user {} (removed={})", userId, removed);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[DemoPortfolio] Failed to clear dismiss flag for {}: {}", userId, e.getMessage());
         }
     }
 
-    /** Returns the configured demo template portfolio ID, or blank if not configured. */
+    /**
+     * Returns the configured demo template portfolio ID, or blank if not
+     * configured.
+     */
     public String getDemoPortfolioId() {
         return demoPortfolioId;
     }
@@ -366,12 +440,20 @@ public class NewUserPortfolioFallbackService {
     }
 
     /**
-     * Soft-hide personal DEMO when a real broker book exists; otherwise find-or-create.
-     * @return active personal DEMO, or null when ineligible / unconfigured / template missing
+     * Soft-hide personal DEMO when a real broker book exists; otherwise
+     * find-or-create.
+     * 
+     * @return active personal DEMO, or null when ineligible / unconfigured /
+     *         template missing
      */
     public PortfolioModelV1 ensurePersonalDemoLifecycle(String userId) {
         if (!isConfigured() || userId == null || userId.isBlank()) {
             return null;
+        }
+
+        DemoLifecycleEntry cachedLifecycle = demoL1Cache.get(userId);
+        if (cachedLifecycle != null && cachedLifecycle.expiresAtMs() > System.currentTimeMillis()) {
+            return cachedLifecycle.demo();
         }
 
         List<PortfolioModelV1> owned = portfolioService.getPortfoliosByUserId(userId);
@@ -381,6 +463,7 @@ public class NewUserPortfolioFallbackService {
 
         if (hasRealBrokerBook(owned)) {
             softHidePersonalDemos(userId, owned);
+            demoL1Cache.put(userId, new DemoLifecycleEntry(null, System.currentTimeMillis() + LIST_L1_TTL_MS));
             return null;
         }
 
@@ -389,21 +472,30 @@ public class NewUserPortfolioFallbackService {
                 .sorted(NewUserPortfolioFallbackService::compareDemoNewestFirst)
                 .collect(Collectors.toList());
         if (!existingDemos.isEmpty()) {
-            // Unique index may lag on first deploys / races — keep newest DEMO, soft-hide extras.
+            // Unique index may lag on first deploys / races — keep newest DEMO, soft-hide
+            // extras.
             PortfolioModelV1 survivor = existingDemos.get(0);
             if (existingDemos.size() > 1) {
                 softHideExtraDemos(userId, existingDemos);
             }
             rememberPersonalDemoId(userId, survivor.getId().toString());
-            return decorateDemo(survivor);
+            PortfolioModelV1 decorated = decorateDemo(survivor);
+            demoL1Cache.put(userId, new DemoLifecycleEntry(decorated, System.currentTimeMillis() + LIST_L1_TTL_MS));
+            return decorated;
         }
 
         PortfolioModelV1 restored = tryRestorePersonalDemo(userId);
         if (restored != null) {
-            return decorateDemo(restored);
+            PortfolioModelV1 decorated = decorateDemo(restored);
+            demoL1Cache.put(userId, new DemoLifecycleEntry(decorated, System.currentTimeMillis() + LIST_L1_TTL_MS));
+            return decorated;
         }
 
-        return clonePersonalDemo(userId);
+        PortfolioModelV1 cloned = clonePersonalDemo(userId);
+        if (cloned != null) {
+            demoL1Cache.put(userId, new DemoLifecycleEntry(cloned, System.currentTimeMillis() + LIST_L1_TTL_MS));
+        }
+        return cloned;
     }
 
     /** Newest updatedAt, then createdAt, then id — deterministic survivor. */
@@ -492,7 +584,8 @@ public class NewUserPortfolioFallbackService {
                 rememberPersonalDemoId(userId, existing.getId().toString());
                 return existing;
             }
-            // Soft-deleted personal DEMO only — never rewrite BROKER/BASKET/PAPER from a stale Redis id.
+            // Soft-deleted personal DEMO only — never rewrite BROKER/BASKET/PAPER from a
+            // stale Redis id.
             if (!PortfolioKind.isDeleted(existing.getPortfolioKind())) {
                 log.warn("[DemoPortfolio] Ignoring stale personal DEMO key for {} id={} kind={}",
                         userId, existing.getId(), existing.getPortfolioKind());
@@ -500,8 +593,7 @@ public class NewUserPortfolioFallbackService {
                 return null;
             }
             PortfolioModelV1 template = fetchTemplate();
-            PortfolioModelV1 restored =
-                    portfolioService.restoreSoftDeletedAsDemo(remembered.trim(), userId, template);
+            PortfolioModelV1 restored = portfolioService.restoreSoftDeletedAsDemo(remembered.trim(), userId, template);
             if (restored != null && restored.getId() != null) {
                 rememberPersonalDemoId(userId, restored.getId().toString());
                 log.info("[DemoPortfolio] Restored personal DEMO id={} for user={}", restored.getId(), userId);
@@ -520,31 +612,35 @@ public class NewUserPortfolioFallbackService {
     }
 
     private void rememberPersonalDemoId(String userId, String portfolioId) {
-        if (userId == null || userId.isBlank() || portfolioId == null || portfolioId.isBlank()) {
+        if (redisTemplate == null || userId == null || userId.isBlank() || portfolioId == null
+                || portfolioId.isBlank()) {
             return;
         }
         try {
             redisTemplate.opsForValue().set(personalDemoKey(userId), portfolioId);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[DemoPortfolio] Failed to remember personal DEMO id for {}: {}", userId, e.getMessage());
         }
     }
 
     private void forgetPersonalDemoId(String userId) {
-        if (userId == null || userId.isBlank()) {
+        if (redisTemplate == null || userId == null || userId.isBlank()) {
             return;
         }
         try {
             redisTemplate.delete(personalDemoKey(userId));
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[DemoPortfolio] Failed to clear personal DEMO id for {}: {}", userId, e.getMessage());
         }
     }
 
     private String recalledPersonalDemoId(String userId) {
+        if (redisTemplate == null || userId == null || userId.isBlank()) {
+            return null;
+        }
         try {
             return redisTemplate.opsForValue().get(personalDemoKey(userId));
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[DemoPortfolio] Failed to recall personal DEMO id for {}: {}", userId, e.getMessage());
             return null;
         }
@@ -588,8 +684,7 @@ public class NewUserPortfolioFallbackService {
                     demoPortfolioId);
             return decorateDemo(saved);
         } catch (DuplicateKeyException dup) {
-            List<PortfolioModelV1> raced =
-                    portfolioService.findByOwnerAndPortfolioKind(userId, PortfolioKind.DEMO);
+            List<PortfolioModelV1> raced = portfolioService.findByOwnerAndPortfolioKind(userId, PortfolioKind.DEMO);
             if (!raced.isEmpty()) {
                 PortfolioModelV1 survivor = raced.get(0);
                 if (survivor.getId() != null) {

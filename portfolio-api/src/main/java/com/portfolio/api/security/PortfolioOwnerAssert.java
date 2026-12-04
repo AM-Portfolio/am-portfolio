@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Asserts the authenticated user owns the portfolio identified by {@code portfolioId}.
@@ -18,7 +19,13 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class PortfolioOwnerAssert {
 
+    private static final long OWNER_L1_TTL_MS = 30_000L;
+
+    private record CachedOwnedPortfolio(PortfolioModelV1 portfolio, long expiresAtMs) {
+    }
+
     private final PortfolioService portfolioService;
+    private final ConcurrentHashMap<String, CachedOwnedPortfolio> ownerCache = new ConcurrentHashMap<>();
 
     /**
      * @return the loaded portfolio when the caller is the owner
@@ -33,6 +40,12 @@ public class PortfolioOwnerAssert {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid portfolioId");
         }
 
+        String cacheKey = userId + "|" + id;
+        CachedOwnedPortfolio cached = ownerCache.get(cacheKey);
+        if (cached != null && cached.expiresAtMs() > System.currentTimeMillis()) {
+            return cached.portfolio();
+        }
+
         PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
         if (portfolio == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Portfolio not found");
@@ -40,6 +53,7 @@ public class PortfolioOwnerAssert {
         if (!userId.equals(portfolio.getOwner())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Not owner of portfolio");
         }
+        ownerCache.put(cacheKey, new CachedOwnedPortfolio(portfolio, System.currentTimeMillis() + OWNER_L1_TTL_MS));
         return portfolio;
     }
 }

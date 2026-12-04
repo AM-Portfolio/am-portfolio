@@ -39,7 +39,10 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
     private final PortfolioHeatmapRedisService heatmapRedisService;
     private final MutualFundNavService mutualFundNavService;
 
-    public PortfolioHeatmapProvider(PortfolioService portfolioService, MarketDataService marketDataService, SecurityDetailsService securityDetailsService, @org.springframework.lang.Nullable PortfolioHeatmapRedisService heatmapRedisService, MutualFundNavService mutualFundNavService) {
+    public PortfolioHeatmapProvider(PortfolioService portfolioService, MarketDataService marketDataService,
+            SecurityDetailsService securityDetailsService,
+            @org.springframework.lang.Nullable PortfolioHeatmapRedisService heatmapRedisService,
+            MutualFundNavService mutualFundNavService) {
         super(portfolioService, marketDataService, securityDetailsService);
         this.heatmapRedisService = heatmapRedisService;
         this.mutualFundNavService = mutualFundNavService;
@@ -53,13 +56,13 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
     @Override
     public Heatmap generateAnalytics(AdvancedAnalyticsRequest request) {
         log.info("Generating sector heatmap for portfolio: {}", request.getCoreIdentifiers().getPortfolioId());
-        
+
         String portfolioId = request.getCoreIdentifiers().getPortfolioId();
         applyAssetScopeToPrefetch(request);
 
-        // Live/1D: never serve Redis mosaic (cash or closed) — stale after-close tiles freeze wrong day%.
-        boolean skipHeatmapCacheRead = shouldApplyTodayChangeOverride(request);
-        if (heatmapRedisService != null && !skipHeatmapCacheRead) {
+        // Check Redis heatmap cache (cash-hours uses short 90s TTL; off-hours uses
+        // 900s).
+        if (heatmapRedisService != null) {
             Optional<Heatmap> cached = heatmapRedisService.getCachedHeatmap(
                     portfolioId, request, request.getCacheOwnerUserId(), request.getCachePersona());
             if (cached.isPresent()) {
@@ -68,187 +71,192 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
         }
 
         return processPortfolioData(
-            portfolioId,
-            request,
-            this::createEmptyResult,
-            (portfolio, portfolioSymbols, marketData) -> {
-                portfolio = filterPortfolioByAssetScope(portfolio, request != null ? request.getAssetScope() : null);
-                if (portfolio.getEquityModels() == null || portfolio.getEquityModels().isEmpty()) {
-                    return createEmptyResult();
-                }
-                // Poisoned scheme tickers (RECLTD × many INF*) → ISIN book keys first.
-                applyIsinBookKeys(portfolio);
-                // ISIN-as-symbol (INF… ETF / unlisted) → broker display ticker for mosaic labels.
-                applyDisplayTickers(portfolio);
-                List<String> displaySymbols = getPortfolioSymbols(portfolio);
-                Map<String, MarketData> displayMarketData = remappedMarketData(marketData, portfolio);
+                portfolioId,
+                request,
+                this::createEmptyResult,
+                (portfolio, portfolioSymbols, marketData) -> {
+                    portfolio = filterPortfolioByAssetScope(portfolio,
+                            request != null ? request.getAssetScope() : null);
+                    if (portfolio.getEquityModels() == null || portfolio.getEquityModels().isEmpty()) {
+                        return createEmptyResult();
+                    }
+                    // Poisoned scheme tickers (RECLTD × many INF*) → ISIN book keys first.
+                    applyIsinBookKeys(portfolio);
+                    // ISIN-as-symbol (INF… ETF / unlisted) → broker display ticker for mosaic
+                    // labels.
+                    applyDisplayTickers(portfolio);
+                    List<String> displaySymbols = getPortfolioSymbols(portfolio);
+                    Map<String, MarketData> displayMarketData = remappedMarketData(marketData, portfolio);
 
-                // Create a map of symbol to holding quantity
-                Map<String, Double> symbolToQuantity = createSymbolToQuantityMap(portfolio);
+                    // Create a map of symbol to holding quantity
+                    Map<String, Double> symbolToQuantity = createSymbolToQuantityMap(portfolio);
 
-                Map<String, EquityModel> equityBySymbol = indexEquities(portfolio);
-                String assetScope = normalizeAssetScope(request != null ? request.getAssetScope() : null);
-                boolean mfScope = "MUTUAL_FUND".equals(assetScope);
+                    Map<String, EquityModel> equityBySymbol = indexEquities(portfolio);
+                    String assetScope = normalizeAssetScope(request != null ? request.getAssetScope() : null);
+                    boolean mfScope = "MUTUAL_FUND".equals(assetScope);
 
-                // MF scope sectors come from schemeClass/name — skip security-details (large cold cost).
-                Map<String, List<String>> sectorToStocks;
-                if (mfScope) {
-                    sectorToStocks = new HashMap<>();
-                } else {
-                    Map<String, com.am.common.amcommondata.model.security.SecurityModel> securityDetails =
-                            getSecurityDetails(displaySymbols, request);
-                    sectorToStocks = securityDetailsService.groupSymbolsBySector(displaySymbols, securityDetails);
-                }
-                List<String> mfIsins = portfolio.getEquityModels() == null ? List.of() : portfolio.getEquityModels().stream()
-                        .filter(Objects::nonNull)
-                        .filter(e -> HoldingInstrumentClassifier.quarantineEquityLtp(
-                                e.getAssetClass(), e.getSymbol(), e.getIsin(), e.getName()))
-                        .map(e -> e.getIsin() != null && !e.getIsin().isBlank() ? e.getIsin() : e.getSymbol())
-                        .filter(HoldingInstrumentClassifier::isSchemeMfIsin)
-                        .distinct()
-                        .toList();
-                Map<String, MutualFundNavMark> mfMarks = mutualFundNavService.getMarks(mfIsins);
-                // Equity holding sector + instrument classifier fills Unknown / blank meta.
-                // MUTUAL_FUND scope: place each scheme under its SEBI category (not one "Mutual Funds" bucket).
-                if (portfolio.getEquityModels() != null) {
-                    for (EquityModel model : portfolio.getEquityModels()) {
-                        String symbol = model.getSymbol();
-                        if (symbol == null || symbol.trim().isEmpty()) {
-                            continue;
-                        }
-                        boolean hasMd = AnalyticsUtils.resolveMarketData(displayMarketData, symbol) != null;
-                        String priceSourceHint = hasMd
-                                ? HoldingInstrumentClassifier.PRICE_LIVE
-                                : HoldingInstrumentClassifier.PRICE_COST;
-                        String equitySector;
-                        if (mfScope) {
-                            // Filtered MF book: parent tiles are SEBI categories only.
-                            equitySector = MutualFundSchemeCategoryResolver.resolveDisplayName(
-                                    model.getSchemeClass(),
-                                    firstNonBlank(model.getName(), model.getCompanyName(), symbol));
-                        } else {
-                            equitySector = HoldingInstrumentClassifier.resolveSector(
-                                    usableEquitySector(model.getSector()),
-                                    symbol,
-                                    model.getIsin(),
-                                    priceSourceHint,
-                                    model.getAssetClass(),
-                                    model.getName());
-                        }
-                        if (equitySector == null || HoldingInstrumentClassifier.isMissingSector(equitySector)) {
-                            continue;
-                        }
-
-                        String currentSector = null;
-                        for (Map.Entry<String, List<String>> entry : sectorToStocks.entrySet()) {
-                            if (entry.getValue().contains(symbol)) {
-                                currentSector = entry.getKey();
-                                break;
+                    // MF scope sectors come from schemeClass/name — skip security-details (large
+                    // cold cost).
+                    Map<String, List<String>> sectorToStocks;
+                    if (mfScope) {
+                        sectorToStocks = new HashMap<>();
+                    } else {
+                        Map<String, com.am.common.amcommondata.model.security.SecurityModel> securityDetails = getSecurityDetails(
+                                displaySymbols, request);
+                        sectorToStocks = securityDetailsService.groupSymbolsBySector(displaySymbols, securityDetails);
+                    }
+                    List<String> mfIsins = portfolio.getEquityModels() == null ? List.of()
+                            : portfolio.getEquityModels().stream()
+                                    .filter(Objects::nonNull)
+                                    .filter(e -> HoldingInstrumentClassifier.quarantineEquityLtp(
+                                            e.getAssetClass(), e.getSymbol(), e.getIsin(), e.getName()))
+                                    .map(e -> e.getIsin() != null && !e.getIsin().isBlank() ? e.getIsin()
+                                            : e.getSymbol())
+                                    .filter(HoldingInstrumentClassifier::isSchemeMfIsin)
+                                    .distinct()
+                                    .toList();
+                    Map<String, MutualFundNavMark> mfMarks = mutualFundNavService.getMarks(mfIsins);
+                    // Equity holding sector + instrument classifier fills Unknown / blank meta.
+                    // MUTUAL_FUND scope: place each scheme under its SEBI category (not one "Mutual
+                    // Funds" bucket).
+                    if (portfolio.getEquityModels() != null) {
+                        for (EquityModel model : portfolio.getEquityModels()) {
+                            String symbol = model.getSymbol();
+                            if (symbol == null || symbol.trim().isEmpty()) {
+                                continue;
                             }
-                        }
-                        boolean forceMfCategory =
-                                mfScope
-                                        && (currentSector == null
-                                                || HoldingInstrumentClassifier.isMissingSector(currentSector)
-                                                || MutualFundSchemeCategory.isMutualFundsBucket(currentSector)
-                                                || !equitySector.equals(currentSector));
-                        // MD often parks NIFTYBEES under Financial Services — force ETF/MF product sectors.
-                        boolean forceProductSector =
-                                !mfScope
-                                        && (HoldingInstrumentClassifier.SECTOR_ETF.equals(equitySector)
-                                                || HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND.equals(equitySector)
-                                                || HoldingInstrumentClassifier.SECTOR_UNLISTED.equals(equitySector))
-                                        && (currentSector == null
-                                                || HoldingInstrumentClassifier.isMissingSector(currentSector)
-                                                || !equitySector.equals(currentSector));
-                        if (forceMfCategory
-                                || forceProductSector
-                                || currentSector == null
-                                || HoldingInstrumentClassifier.isMissingSector(currentSector)) {
-                            if (currentSector != null) {
-                                sectorToStocks.get(currentSector).remove(symbol);
-                                if (sectorToStocks.get(currentSector).isEmpty()) {
-                                    sectorToStocks.remove(currentSector);
+                            boolean hasMd = AnalyticsUtils.resolveMarketData(displayMarketData, symbol) != null;
+                            String priceSourceHint = hasMd
+                                    ? HoldingInstrumentClassifier.PRICE_LIVE
+                                    : HoldingInstrumentClassifier.PRICE_COST;
+                            String equitySector;
+                            if (mfScope) {
+                                // Filtered MF book: parent tiles are SEBI categories only.
+                                equitySector = MutualFundSchemeCategoryResolver.resolveDisplayName(
+                                        model.getSchemeClass(),
+                                        firstNonBlank(model.getName(), model.getCompanyName(), symbol));
+                            } else {
+                                equitySector = HoldingInstrumentClassifier.resolveSector(
+                                        usableEquitySector(model.getSector()),
+                                        symbol,
+                                        model.getIsin(),
+                                        priceSourceHint,
+                                        model.getAssetClass(),
+                                        model.getName());
+                            }
+                            if (equitySector == null || HoldingInstrumentClassifier.isMissingSector(equitySector)) {
+                                continue;
+                            }
+
+                            String currentSector = null;
+                            for (Map.Entry<String, List<String>> entry : sectorToStocks.entrySet()) {
+                                if (entry.getValue().contains(symbol)) {
+                                    currentSector = entry.getKey();
+                                    break;
                                 }
                             }
-                            sectorToStocks.computeIfAbsent(equitySector, k -> new ArrayList<>()).add(symbol);
+                            boolean forceMfCategory = mfScope
+                                    && (currentSector == null
+                                            || HoldingInstrumentClassifier.isMissingSector(currentSector)
+                                            || MutualFundSchemeCategory.isMutualFundsBucket(currentSector)
+                                            || !equitySector.equals(currentSector));
+                            // MD often parks NIFTYBEES under Financial Services — force ETF/MF product
+                            // sectors.
+                            boolean forceProductSector = !mfScope
+                                    && (HoldingInstrumentClassifier.SECTOR_ETF.equals(equitySector)
+                                            || HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND.equals(equitySector)
+                                            || HoldingInstrumentClassifier.SECTOR_UNLISTED.equals(equitySector))
+                                    && (currentSector == null
+                                            || HoldingInstrumentClassifier.isMissingSector(currentSector)
+                                            || !equitySector.equals(currentSector));
+                            if (forceMfCategory
+                                    || forceProductSector
+                                    || currentSector == null
+                                    || HoldingInstrumentClassifier.isMissingSector(currentSector)) {
+                                if (currentSector != null) {
+                                    sectorToStocks.get(currentSector).remove(symbol);
+                                    if (sectorToStocks.get(currentSector).isEmpty()) {
+                                        sectorToStocks.remove(currentSector);
+                                    }
+                                }
+                                sectorToStocks.computeIfAbsent(equitySector, k -> new ArrayList<>()).add(symbol);
+                            }
                         }
                     }
-                }
-                
-                // Process market data by sector and compute total portfolio value in one pass
-                Map<String, List<MarketData>> sectorMarketDataMap = new HashMap<>();
-                Map<String, List<Double>> sectorQuantitiesMap = new HashMap<>();
-                Map<String, String> symbolPriceSource = new HashMap<>();
-                double[] totalPortfolioValue = {0.0};
-                groupMarketDataBySector(
-                        displayMarketData,
-                        sectorToStocks,
-                        symbolToQuantity,
-                        equityBySymbol,
-                        mfMarks,
-                        sectorMarketDataMap,
-                        sectorQuantitiesMap,
-                        symbolPriceSource,
-                        totalPortfolioValue);
-                
-                // Day/% live override only for 1D / live requests. Historical TF uses
-                // HeatmapUtils period return from hist previousClose → lastPrice.
-                Map<String, Double> symbolToChangePercent = new HashMap<>();
-                if (shouldApplyTodayChangeOverride(request) && portfolio.getEquityModels() != null) {
-                    for (EquityModel model : portfolio.getEquityModels()) {
-                        if (model.getSymbol() != null && model.getTodayProfitLossPercentage() != null
-                                && !HoldingInstrumentClassifier.quarantineEquityLtp(
-                                        model.getAssetClass(), model.getSymbol(), model.getIsin(), model.getName())) {
-                            symbolToChangePercent.put(model.getSymbol(), model.getTodayProfitLossPercentage());
+
+                    // Process market data by sector and compute total portfolio value in one pass
+                    Map<String, List<MarketData>> sectorMarketDataMap = new HashMap<>();
+                    Map<String, List<Double>> sectorQuantitiesMap = new HashMap<>();
+                    Map<String, String> symbolPriceSource = new HashMap<>();
+                    double[] totalPortfolioValue = { 0.0 };
+                    groupMarketDataBySector(
+                            displayMarketData,
+                            sectorToStocks,
+                            symbolToQuantity,
+                            equityBySymbol,
+                            mfMarks,
+                            sectorMarketDataMap,
+                            sectorQuantitiesMap,
+                            symbolPriceSource,
+                            totalPortfolioValue);
+
+                    // Day/% live override only for 1D / live requests. Historical TF uses
+                    // HeatmapUtils period return from hist previousClose → lastPrice.
+                    Map<String, Double> symbolToChangePercent = new HashMap<>();
+                    if (shouldApplyTodayChangeOverride(request) && portfolio.getEquityModels() != null) {
+                        for (EquityModel model : portfolio.getEquityModels()) {
+                            if (model.getSymbol() != null && model.getTodayProfitLossPercentage() != null
+                                    && !HoldingInstrumentClassifier.quarantineEquityLtp(
+                                            model.getAssetClass(), model.getSymbol(), model.getIsin(),
+                                            model.getName())) {
+                                symbolToChangePercent.put(model.getSymbol(), model.getTodayProfitLossPercentage());
+                            }
                         }
                     }
-                }
-                
-                // Calculate performance for each sector
-                List<Heatmap.SectorPerformance> sectorPerformances = calculateSectorPerformances(
-                        sectorMarketDataMap,
-                        sectorQuantitiesMap,
-                        symbolToQuantity,
-                        symbolToChangePercent,
-                        symbolPriceSource,
-                        equityBySymbol,
-                        totalPortfolioValue[0]);
-                
-                // Create heatmap with domain-driven approach
-                Heatmap heatmap = Heatmap.builder()
-                    .portfolioId(portfolioId)
-                    .timestamp(Instant.now())
-                    .sectors(sectorPerformances)
-                    .build();
-                    
-                // Use domain method to sort sectors
-                heatmap.sortSectorsByPerformance();
-                
-                log.info("Generated heatmap with {} sectors for portfolio: {}", sectorPerformances.size(), portfolioId);
-                
-                if (heatmapRedisService != null
-                        && !skipHeatmapCacheRead
-                        && heatmap.getSectors() != null
-                        && !heatmap.getSectors().isEmpty()) {
-                    heatmapRedisService.cacheHeatmap(
-                            heatmap, portfolioId, request,
-                            request.getCacheOwnerUserId(), request.getCachePersona());
-                }
-                
-                return heatmap;
-            }
-        );
+
+                    // Calculate performance for each sector
+                    List<Heatmap.SectorPerformance> sectorPerformances = calculateSectorPerformances(
+                            sectorMarketDataMap,
+                            sectorQuantitiesMap,
+                            symbolToQuantity,
+                            symbolToChangePercent,
+                            symbolPriceSource,
+                            equityBySymbol,
+                            totalPortfolioValue[0]);
+
+                    // Create heatmap with domain-driven approach
+                    Heatmap heatmap = Heatmap.builder()
+                            .portfolioId(portfolioId)
+                            .timestamp(Instant.now())
+                            .sectors(sectorPerformances)
+                            .build();
+
+                    // Use domain method to sort sectors
+                    heatmap.sortSectorsByPerformance();
+
+                    log.info("Generated heatmap with {} sectors for portfolio: {}", sectorPerformances.size(),
+                            portfolioId);
+
+                    if (heatmapRedisService != null
+                            && heatmap.getSectors() != null
+                            && !heatmap.getSectors().isEmpty()) {
+                        heatmapRedisService.cacheHeatmap(
+                                heatmap, portfolioId, request,
+                                request.getCacheOwnerUserId(), request.getCachePersona());
+                    }
+
+                    return heatmap;
+                });
     }
-    
+
     /**
      * Create empty result when no data is available
      */
     private Heatmap createEmptyResult() {
         return Heatmap.builder()
-            .timestamp(Instant.now())
-            .sectors(Collections.emptyList())
-            .build();
+                .timestamp(Instant.now())
+                .sectors(Collections.emptyList())
+                .build();
     }
 
     /**
@@ -360,23 +368,25 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
         request.setPrefetchedPortfolio(
                 filterPortfolioByAssetScope(request.getPrefetchedPortfolio(), request.getAssetScope()));
     }
-    
+
     /**
      * Create a map of symbol to holding quantity.
-     * Duplicate symbols still sum — callers must not invent colliding display tickers for distinct ISINs.
+     * Duplicate symbols still sum — callers must not invent colliding display
+     * tickers for distinct ISINs.
      */
     private Map<String, Double> createSymbolToQuantityMap(PortfolioModelV1 portfolio) {
         log.debug("Creating symbol to quantity map for portfolio: {}", portfolio.getName());
         return portfolio.getEquityModels().stream()
-            .filter(e -> e != null && e.getSymbol() != null && !e.getSymbol().isBlank())
-            .collect(Collectors.toMap(
-                EquityModel::getSymbol,
-                e -> e.getQuantity() != null ? e.getQuantity() : 0.0,
-                (a, b) -> a + b));
+                .filter(e -> e != null && e.getSymbol() != null && !e.getSymbol().isBlank())
+                .collect(Collectors.toMap(
+                        EquityModel::getSymbol,
+                        e -> e.getQuantity() != null ? e.getQuantity() : 0.0,
+                        (a, b) -> a + b));
     }
-    
+
     /**
-     * Group market data by sector. Cost-basis synthetic quotes keep unlisted rows on the mosaic.
+     * Group market data by sector. Cost-basis synthetic quotes keep unlisted rows
+     * on the mosaic.
      */
     private void groupMarketDataBySector(
             Map<String, MarketData> marketData,
@@ -389,19 +399,18 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
             Map<String, String> symbolPriceSource,
             double[] totalPortfolioValue) {
         log.debug("Grouping {} stocks by sector", marketData != null ? marketData.size() : 0);
-        
+
         // Build inverted index for O(1) sector lookup
         Map<String, String> symbolToSector = new HashMap<>();
-        sectorToStocks.forEach((sector, symbols) -> 
-            symbols.forEach(sym -> symbolToSector.put(sym, sector))
-        );
-        
+        sectorToStocks.forEach((sector, symbols) -> symbols.forEach(sym -> symbolToSector.put(sym, sector)));
+
         for (String symbol : symbolToQuantity.keySet()) {
             EquityModel equity = equityBySymbol.get(symbol);
             MarketData data = AnalyticsUtils.resolveMarketData(marketData, symbol);
             String priceSource = HoldingInstrumentClassifier.PRICE_LIVE;
             String mfIsin = equity != null && equity.getIsin() != null && !equity.getIsin().isBlank()
-                    ? equity.getIsin() : symbol;
+                    ? equity.getIsin()
+                    : symbol;
             MutualFundNavMark navMark = mfMarks != null ? mfMarks.get(mfIsin.toUpperCase(Locale.ROOT)) : null;
 
             // Scheme MF / unsafe AMC→equity: never paint with equity cash LTP.
@@ -422,8 +431,9 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
                 var navBuilder = MarketData.builder()
                         .symbol(symbol)
                         .lastPrice(navMark.nav())
-                        .timestamp(navMark.navDate() == null ? null : navMark.navDate()
-                                .atStartOfDay(java.time.ZoneId.of("Asia/Kolkata")).toInstant());
+                        .timestamp(navMark.navDate() == null ? null
+                                : navMark.navDate()
+                                        .atStartOfDay(java.time.ZoneId.of("Asia/Kolkata")).toInstant());
                 if (navMark.previousNav() != null && navMark.previousNav() > 0) {
                     navBuilder.previousClose(navMark.previousNav());
                 }
@@ -465,8 +475,10 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
                 log.info("Heatmap cost-basis fallback for symbol={} price={}", symbol, cost);
             }
 
-            // Trust sectorToStocks (incl. SEBI MF categories). Force ETF/MF product sectors;
-            // fill Unknown/blank via classifier. Never leave NIFTYBEES under Financial Services.
+            // Trust sectorToStocks (incl. SEBI MF categories). Force ETF/MF product
+            // sectors;
+            // fill Unknown/blank via classifier. Never leave NIFTYBEES under Financial
+            // Services.
             String sector = symbolToSector.getOrDefault(symbol, "Unknown");
             String classified = HoldingInstrumentClassifier.resolveSector(
                     HoldingInstrumentClassifier.isMissingSector(sector) ? null : sector,
@@ -489,15 +501,15 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
                     sector = classified;
                 }
             }
-            
+
             sectorMarketDataMap.computeIfAbsent(sector, k -> new ArrayList<>())
-                .add(data);
-            
+                    .add(data);
+
             double quantity = symbolToQuantity.getOrDefault(symbol, 0.0);
             sectorQuantitiesMap.computeIfAbsent(sector, k -> new ArrayList<>())
-                .add(quantity);
+                    .add(quantity);
             symbolPriceSource.put(symbol, priceSource);
-                
+
             double resolvedPrice = 0.0;
             if (data.getLastPrice() != null && data.getLastPrice() > 0) {
                 resolvedPrice = data.getLastPrice();
@@ -524,8 +536,10 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
     }
 
     /**
-     * Force ISIN as the in-memory symbol for scheme MF / unsafe AMC→equity maps so distinct
-     * demat schemes that share a poisoned ticker (RECLTD) never collapse into one mosaic cell.
+     * Force ISIN as the in-memory symbol for scheme MF / unsafe AMC→equity maps so
+     * distinct
+     * demat schemes that share a poisoned ticker (RECLTD) never collapse into one
+     * mosaic cell.
      */
     static void applyIsinBookKeys(PortfolioModelV1 portfolio) {
         if (portfolio == null || portfolio.getEquityModels() == null) {
@@ -553,9 +567,11 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
     }
 
     /**
-     * Replace ISIN-shaped equity symbols with broker display tickers (request-scoped; not persisted).
+     * Replace ISIN-shaped equity symbols with broker display tickers
+     * (request-scoped; not persisted).
      * Scheme MF rows that must keep an ISIN book key are left alone — renaming
-     * {@code …-DIRECT-GROWTH} tails to {@code GROWTH} collapses many schemes into one mosaic cell.
+     * {@code …-DIRECT-GROWTH} tails to {@code GROWTH} collapses many schemes into
+     * one mosaic cell.
      */
     static void applyDisplayTickers(PortfolioModelV1 portfolio) {
         if (portfolio == null || portfolio.getEquityModels() == null) {
@@ -572,7 +588,8 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
             if (equity.getIsin() == null || equity.getIsin().isBlank()) {
                 equity.setIsin(symbol.trim().toUpperCase(Locale.ROOT));
             }
-            // Never rename scheme-MF ISIN keys to plan-suffix display tokens (GROWTH, etc.).
+            // Never rename scheme-MF ISIN keys to plan-suffix display tokens (GROWTH,
+            // etc.).
             if (HoldingInstrumentClassifier.mustKeepIsinBookKey(
                     equity.getAssetClass(), symbol, equity.getIsin(), equity.getName())) {
                 continue;
@@ -590,7 +607,8 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
     }
 
     /**
-     * Re-key market data from ISIN keys to display tickers after {@link #applyDisplayTickers}.
+     * Re-key market data from ISIN keys to display tickers after
+     * {@link #applyDisplayTickers}.
      */
     static Map<String, MarketData> remappedMarketData(
             Map<String, MarketData> marketData, PortfolioModelV1 portfolio) {
@@ -654,7 +672,8 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
     }
 
     /**
-     * Book price when live MD is missing: cost, then import/statement mark, then currentPrice.
+     * Book price when live MD is missing: cost, then import/statement mark, then
+     * currentPrice.
      */
     static Double costBasisPrice(EquityModel equity) {
         if (equity == null) {
@@ -677,9 +696,7 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
         }
         return null;
     }
-    
-    
-    
+
     /**
      * Calculate performance for each sector with domain-driven approach
      */
@@ -691,17 +708,17 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
             Map<String, String> symbolPriceSource,
             Map<String, EquityModel> equityBySymbol,
             double totalPortfolioValue) {
-        
+
         log.debug("Calculating performance metrics for {} sectors", sectorMarketDataMap.size());
         List<Heatmap.SectorPerformance> sectorPerformances = new ArrayList<>();
-        
+
         log.debug("Total portfolio value for weightage calculation: {}", totalPortfolioValue);
-        
+
         for (Map.Entry<String, List<MarketData>> entry : sectorMarketDataMap.entrySet()) {
             String sectorName = entry.getKey();
             List<MarketData> sectorStocks = entry.getValue();
             List<Double> quantities = sectorQuantitiesMap.get(sectorName);
-            
+
             // Extract symbols for this sector
             List<String> symbols = new ArrayList<>();
             for (MarketData data : sectorStocks) {
@@ -715,7 +732,7 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
                             break;
                         }
                     }
-                    
+
                     // If still null, use a placeholder
                     if (symbol == null || symbol.isEmpty()) {
                         symbol = "UNKNOWN-" + symbols.size();
@@ -724,16 +741,17 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
                 symbols.add(symbol);
                 log.debug("Added symbol: {} to sector: {}", symbol, sectorName);
             }
-            
-            // Create complete sector performance with stock details using domain-driven approach
+
+            // Create complete sector performance with stock details using domain-driven
+            // approach
             Heatmap.SectorPerformance sectorPerformance = HeatmapUtils.createCompleteSectorPerformance(
-                sectorName,
-                null, // Let the utility generate a sector code
-                sectorStocks,
-                quantities,
-                symbols,
-                totalPortfolioValue,
-                symbolToChangePercent);
+                    sectorName,
+                    null, // Let the utility generate a sector code
+                    sectorStocks,
+                    quantities,
+                    symbols,
+                    totalPortfolioValue,
+                    symbolToChangePercent);
 
             if (sectorPerformance.getStocks() != null) {
                 for (Heatmap.StockDetail stock : sectorPerformance.getStocks()) {
@@ -760,14 +778,15 @@ public class PortfolioHeatmapProvider extends AbstractPortfolioAnalyticsProvider
                     }
                 }
             }
-            
+
             sectorPerformances.add(sectorPerformance);
         }
-        
+
         return sectorPerformances;
     }
-    
-    // calculateTotalSectorValues has been merged into groupMarketDataBySector for performance
-    
+
+    // calculateTotalSectorValues has been merged into groupMarketDataBySector for
+    // performance
+
     // SectorMetrics class and related methods have been moved to HeatmapUtils
 }

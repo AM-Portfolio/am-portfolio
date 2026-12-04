@@ -31,8 +31,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Orchestrates snapshot → health + risk + xray; stress; what-if; report preview.
- * Intelligence responses use fail-open Redis cache + in-process single-flight (WS7).
+ * Orchestrates snapshot → health + risk + xray; stress; what-if; report
+ * preview.
+ * Intelligence responses use fail-open Redis cache + in-process single-flight
+ * (WS7).
  */
 @Service
 @RequiredArgsConstructor
@@ -47,31 +49,31 @@ public class PortfolioIntelligenceService {
     private final StressEngine stressEngine;
     private final WhatIfEngine whatIfEngine;
     private final IntelligenceSuggestService intelligenceSuggestService;
+    @org.springframework.lang.Nullable
     private final PortfolioIntelligenceRedisService intelligenceRedisService;
     private final MeterRegistry meterRegistry;
 
-    private final ConcurrentHashMap<String, CompletableFuture<PortfolioIntelligenceResponse>> inFlight =
-            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<PortfolioIntelligenceResponse>> inFlight = new ConcurrentHashMap<>();
 
     private final ConcurrentHashMap<String, CachedStress> stressL1 = new ConcurrentHashMap<>();
     private static final long STRESS_L1_TTL_MS = 30_000L;
     /** Short guard so ASSUMED cold misses do not re-pay soft-wait on click spam. */
     private static final long STRESS_ASSUMED_L1_TTL_MS = 10_000L;
 
-    private record CachedStress(StressResponse response, long expiresAtMs, boolean assumed) {}
+    private record CachedStress(StressResponse response, long expiresAtMs, boolean assumed) {
+    }
 
     @PostConstruct
     void wireHistoryWarmedListener() {
         snapshotFactory.setHistoryWarmedListener(this::onHistoryWarmed);
     }
 
-    /** After hist Redis warm: drop sticky ASSUMED stress L1 and cold Overview intel. */
+    /**
+     * After hist Redis warm: drop sticky ASSUMED stress L1 so stress upgrades to
+     * empirical beta.
+     */
     void onHistoryWarmed(String portfolioId) {
         evictStressL1(portfolioId);
-        if (portfolioId != null && !portfolioId.isBlank()) {
-            intelligenceRedisService.evict(portfolioId);
-            log.debug("Evicted intel cache after hist warm portfolioId={}", portfolioId);
-        }
     }
 
     /** Drop sticky ASSUMED stress entries after hist Redis warm. */
@@ -139,23 +141,25 @@ public class PortfolioIntelligenceService {
         Timer.Sample sample = Timer.start(meterRegistry);
         boolean cacheHit = false;
         try {
-            var cached = intelligenceRedisService.get(portfolioId);
+            var cached = intelligenceRedisService != null
+                    ? intelligenceRedisService.get(portfolioId)
+                    : java.util.Optional.<PortfolioIntelligenceResponse>empty();
             if (cached.isPresent()) {
                 cacheHit = true;
                 return cached.get();
             }
 
             CompletableFuture<PortfolioIntelligenceResponse> created = new CompletableFuture<>();
-            CompletableFuture<PortfolioIntelligenceResponse> existing =
-                    inFlight.putIfAbsent(portfolioId, created);
+            CompletableFuture<PortfolioIntelligenceResponse> existing = inFlight.putIfAbsent(portfolioId, created);
             if (existing == null) {
                 try {
                     // leanSecurity=true: Overview/Health/X-Ray must not wait 12s on sector HTTP.
-                    PortfolioIntelligenceSnapshot snapshot =
-                            buildSnapshot(portfolioId, ownedPortfolio, true, true, 0L, true);
+                    PortfolioIntelligenceSnapshot snapshot = buildSnapshot(portfolioId, ownedPortfolio, true, true, 0L,
+                            true);
                     PortfolioIntelligenceResponse response = toIntelligenceResponse(snapshot);
-                    // Cache the first paint even when beta is still warming. Hist warm evicts it.
-                    intelligenceRedisService.put(portfolioId, response);
+                    if (intelligenceRedisService != null) {
+                        intelligenceRedisService.put(portfolioId, response);
+                    }
                     created.complete(response);
                     return response;
                 } catch (Throwable t) {
@@ -257,12 +261,21 @@ public class PortfolioIntelligenceService {
             int limit,
             PortfolioModelV1 ownedPortfolio) {
         PortfolioIntelligenceSnapshot snapshot = buildSnapshot(portfolioId, ownedPortfolio, false);
-        IntelligenceSuggestResponse response =
-                intelligenceSuggestService.suggest(snapshot, context, query, wire, limit);
+        IntelligenceSuggestResponse response = intelligenceSuggestService.suggest(snapshot, context, query, wire,
+                limit);
         if (isAggregateCacheKey(portfolioId) && response != null) {
             response.setPortfolioId(AggregatePortfolioKeys.RESPONSE_PORTFOLIO_ID);
         }
         return response;
+    }
+
+    public java.util.Optional<StressResponse> getCachedStress(String portfolioId, StressRequest request) {
+        StressRequest effective = request != null ? request : new StressRequest();
+        CachedStress hit = stressL1.get(stressCacheKey(portfolioId, effective));
+        if (hit != null && hit.expiresAtMs() > System.currentTimeMillis()) {
+            return java.util.Optional.ofNullable(hit.response());
+        }
+        return java.util.Optional.empty();
     }
 
     public StressResponse stress(String portfolioId, StressRequest request) {
@@ -279,7 +292,8 @@ public class PortfolioIntelligenceService {
                 return hit.response();
             }
 
-            // Soft fail-open on cold intel-hist (default 2.5s). Lean security skips peer/index enrich.
+            // Soft fail-open on cold intel-hist (default 2.5s). Lean security skips
+            // peer/index enrich.
             PortfolioIntelligenceSnapshot snapshot = buildSnapshot(
                     portfolioId,
                     ownedPortfolio,

@@ -31,6 +31,8 @@ public class DefaultCashSessionClock implements CashSessionClock {
 
     private final MarketCalendarClient calendarClient;
     private final AtomicReference<CachedStatus> statusCache = new AtomicReference<>();
+    private final java.util.concurrent.ConcurrentHashMap<LocalDate, Boolean> openDayCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     public DefaultCashSessionClock(MarketCalendarClient calendarClient) {
         this.calendarClient = calendarClient;
@@ -123,11 +125,19 @@ public class DefaultCashSessionClock implements CashSessionClock {
         if (dow == DayOfWeek.SATURDAY || dow == DayOfWeek.SUNDAY) {
             return false;
         }
+        Boolean cached = openDayCache.get(date);
+        if (cached != null) {
+            return cached;
+        }
         try {
             MarketSessionTiming timing = calendarClient.getTimings(EXCHANGE, date).block();
             if (timing == null) {
                 return true; // weekday with no timing payload → treat as open day
             }
+            if (openDayCache.size() > 512) {
+                openDayCache.clear();
+            }
+            openDayCache.put(date, timing.isOpen());
             return timing.isOpen();
         } catch (Exception e) {
             log.debug("[CashSessionClock] timings miss date={}: {}", date, e.getMessage());
