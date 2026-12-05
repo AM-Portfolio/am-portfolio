@@ -34,8 +34,8 @@
             <appender-ref ref="CONSOLE"/>
         </root>
 
-        <!-- Fine-grained portfolio logging for local debugging -->
-        <logger name="com.portfolio" level="DEBUG" additivity="false">
+        <!-- Portfolio logging default INFO (override with LOG_LEVEL_PORTFOLIO=DEBUG locally) -->
+        <logger name="com.portfolio" level="${LOG_LEVEL_PORTFOLIO:-INFO}" additivity="false">
             <appender-ref ref="CONSOLE"/>
         </logger>
     </springProfile>
@@ -72,5 +72,8 @@
     <!-- ─── Always-on suppressions ───────────────────────────────────────────── -->
     <logger name="org.apache.catalina" level="WARN"/>
     <logger name="io.lettuce" level="WARN"/>
+    <logger name="org.springframework.data.mongodb.core.MongoTemplate" level="WARN"/>
+    <logger name="com.portfolio.kafka.consumer.StockPriceUpdateConsumerService" level="WARN"/>
+    <logger name="com.portfolio.redis.service.StockPriceRedisService" level="WARN"/>
 
 </configuration>

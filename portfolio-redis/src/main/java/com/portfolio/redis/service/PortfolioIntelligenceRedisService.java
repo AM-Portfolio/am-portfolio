@@ -15,7 +15,8 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * Fail-open Redis cache for portfolio intelligence Overview responses (WS7).
- * In-process L1 covers cases where Redis put/get silently no-ops (e.g. GrowthBook flag).
+ * In-process L1 covers cases where Redis put/get silently no-ops (e.g.
+ * GrowthBook flag).
  */
 @Service
 @Slf4j
@@ -24,19 +25,27 @@ public class PortfolioIntelligenceRedisService {
     @Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 
-    /** v2 busts Equity-only Class L2 after MF/NPS assetClass merge fix. */
-    @Value("${spring.data.redis.portfolio-intel.key-prefix:portfolio:intel:v2:}")
+    /**
+     * v4 busts lean-Unknown X-Ray sector slices after security-details wait parity
+     * with heatmap.
+     */
+    @Value("${spring.data.redis.portfolio-intel.key-prefix:${REDIS_KEY_PREFIX:portfolio:}intel:v4:}")
     private String keyPrefix;
 
-    @Value("${spring.data.redis.portfolio-intel.ttl:90}")
+    @Value("${spring.data.redis.portfolio-intel.ttl:300}")
     private int ttlSeconds;
 
-    private static final long L1_TTL_MS = 45_000L;
+    /**
+     * Keep L1 aligned with summary/intel Redis TTL so X-Ray does not rebuild
+     * mid-window.
+     */
+    private static final long L1_TTL_MS = 300_000L;
 
     private final RedisTemplate<String, PortfolioIntelligenceResponse> portfolioIntelligenceRedisTemplate;
     private final ConcurrentHashMap<String, L1Entry> l1 = new ConcurrentHashMap<>();
 
-    private record L1Entry(PortfolioIntelligenceResponse response, long expiresAtMs) {}
+    private record L1Entry(PortfolioIntelligenceResponse response, long expiresAtMs) {
+    }
 
     public PortfolioIntelligenceRedisService(
             @Nullable RedisTemplate<String, PortfolioIntelligenceResponse> portfolioIntelligenceRedisTemplate) {
@@ -109,7 +118,10 @@ public class PortfolioIntelligenceRedisService {
         }
     }
 
-    /** Evict All-Portfolios aggregate intel for the owner (key {@code user:{userId}:all}). */
+    /**
+     * Evict All-Portfolios aggregate intel for the owner (key
+     * {@code user:{userId}:all}).
+     */
     public void evictAggregateForUser(String userId) {
         if (userId == null || userId.isBlank()) {
             return;

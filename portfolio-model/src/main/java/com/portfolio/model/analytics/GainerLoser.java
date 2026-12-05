@@ -65,6 +65,22 @@ public class GainerLoser {
         private Double previousClose;
         
         private String sector;
+
+        /** Portfolio position size — UI displays only; no client-side rank math. */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private Double quantity;
+
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private Double avgPrice;
+
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private Double investedAmount;
+
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private Double marketValue;
+
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private Double totalReturn;
     }
     
     /**

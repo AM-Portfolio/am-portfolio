@@ -19,31 +19,24 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 public class MarketIndicesUpdateConsumerService {
 
     private final ObjectMapper objectMapper;
+    @org.springframework.lang.Nullable
     private final MarketIndexIndicesRedisService marketIndexIndicesRedisService;
 
-    @KafkaListener(topics = "${app.kafka.market-index.topic:${app.kafka.market-index.consumer.topic:nse-stock-indices-update}}", 
-                  groupId = "${app.kafka.market-index.consumer.id:am-market-index-group-1}",
-                  containerFactory = "kafkaListenerContainerFactory")
+    @KafkaListener(topics = "${app.kafka.market-index.topic:${app.kafka.market-index.consumer.topic:nse-stock-indices-update}}", groupId = "${app.kafka.market-index.consumer.id:am-market-index-group-1}", containerFactory = "kafkaListenerContainerFactory")
     public void consume(String message, Acknowledgment acknowledgment) {
         try {
-            log.info("Received message: {}", message);
-            
-            // Convert JSON string to PortfolioUpdateEvent
-            MarketIndexIndicesPriceUpdateEvent event = objectMapper.readValue(message, MarketIndexIndicesPriceUpdateEvent.class);
-            log.info("Converted to event: {}", event);
-              
-            // Process the event
+            MarketIndexIndicesPriceUpdateEvent event = objectMapper.readValue(message,
+                    MarketIndexIndicesPriceUpdateEvent.class);
             processMessage(event);
-            
-            // If processing was successful, acknowledge the message
             acknowledgment.acknowledge();
-            log.info("Message processed and acknowledged successfully");
         } catch (Exception e) {
-            log.error("Failed to process message: {}. Error: {}", message, e.getMessage(), e);
+            log.error("Failed to process market index message. Error: {}", e.getMessage());
         }
     }
 
     private void processMessage(MarketIndexIndicesPriceUpdateEvent event) {
-        marketIndexIndicesRedisService.cacheMarketIndexIndicesUpdateBatch(event.getMarketIndices());
+        if (marketIndexIndicesRedisService != null && event != null && event.getMarketIndices() != null) {
+            marketIndexIndicesRedisService.cacheMarketIndexIndicesUpdateBatch(event.getMarketIndices());
+        }
     }
 }

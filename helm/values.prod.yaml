@@ -20,8 +20,6 @@ vault:
       path: apps/data/prod/services/am-auth
     infra:
       path: apps/data/prod/infra/postgres
-    portfolio:
-      path: apps/data/prod/services/am-portfolio
     parser:
       path: apps/data/prod/services/am-parser
     market:
@@ -58,14 +56,23 @@ env:
   SPRING_PROFILES_ACTIVE: "prod,security"
   REDIS_CACHE_ENABLED: "true"
   PORTFOLIO_REDIS_ENABLED: "true"
+  REDIS_KEY_PREFIX: "am-portfolio-prod:"
   # Diversification A/B/C + annualized vol (Overview Volatility factor)
   PORTFOLIO_INTEL_HEALTH_V2: "true"
+  # Env list replaces am.security.public-paths defaults — keep Trade S2S paths.
+  AM_SECURITY_PUBLIC_PATHS_0: "/actuator/**"
+  AM_SECURITY_PUBLIC_PATHS_1: "/health"
+  AM_SECURITY_PUBLIC_PATHS_2: "/swagger-ui.html"
+  AM_SECURITY_PUBLIC_PATHS_3: "/swagger-ui/**"
+  AM_SECURITY_PUBLIC_PATHS_4: "/v3/api-docs/**"
+  AM_SECURITY_PUBLIC_PATHS_5: "/api-docs/**"
+  AM_SECURITY_PUBLIC_PATHS_6: "/v1/portfolios/internal/**"
+  AM_SECURITY_PUBLIC_PATHS_7: "/v1/portfolios/sync"
 
 resources:
   limits:
-    cpu: 1000m
-    memory: 1024Mi
+    cpu: 1500m
+    memory: 1536Mi
   requests:
-    cpu: 100m
-    memory: 256Mi
-
+    cpu: 500m
+    memory: 512Mi

@@ -1,7 +1,7 @@
 package com.portfolio.service.portfolio;
 
-import java.time.LocalDateTime;
 import java.util.Optional;
+import java.time.LocalDateTime;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -29,17 +29,18 @@ public class PortfolioSummaryMongoService {
 
     @Async("taskExecutor")
     public void cachePortfolioSummary(PortfolioSummaryV1 summary, String userId, TimeInterval interval, String portfolioId) {
+        if (summary == null || userId == null || userId.isBlank()) {
+            return;
+        }
         String key = buildKey(userId, interval, portfolioId);
         try {
             Query query = new Query(Criteria.where("_id").is(key));
             Update update = new Update()
-                .set("summary", summary)
-                .set("updatedAt", LocalDateTime.now());
-            
+                    .set("summary", summary)
+                    .set("updatedAt", LocalDateTime.now());
             mongoTemplate.upsert(query, update, "portfolio_summary_cache");
-            log.debug("Cached calculated portfolio summary in MongoDB for key: {}", key);
         } catch (Exception e) {
-            log.error("Error caching portfolio summary to Mongo for key {}: {}", key, e.getMessage());
+            log.warn("Failed Mongo summary cache upsert key={}: {}", key, e.getMessage());
         }
     }
 
@@ -48,20 +49,18 @@ public class PortfolioSummaryMongoService {
         try {
             Query query = new Query(Criteria.where("_id").is(key));
             MongoCacheDoc doc = mongoTemplate.findOne(query, MongoCacheDoc.class, "portfolio_summary_cache");
-            
-            if (doc != null && doc.getSummary() != null) {
-                LocalDateTime cutoff = LocalDateTime.now().minusMinutes(freshnessMinutes);
-                if (doc.getUpdatedAt() != null && doc.getUpdatedAt().isAfter(cutoff)) {
-                    log.debug("Found fresh portfolio summary in Mongo cache for key: {}", key);
-                    return Optional.of(doc.getSummary());
-                } else {
-                    log.debug("Found stale portfolio summary in Mongo cache for key: {}", key);
-                }
+            if (doc == null || doc.getSummary() == null) {
+                return Optional.empty();
             }
+            LocalDateTime last = doc.getUpdatedAt();
+            if (last == null || last.isBefore(LocalDateTime.now().minusMinutes(Math.max(1, freshnessMinutes)))) {
+                return Optional.empty();
+            }
+            return Optional.of(doc.getSummary());
         } catch (Exception e) {
-            log.error("Error retrieving portfolio summary from Mongo cache for key {}: {}", key, e.getMessage());
+            log.warn("Failed Mongo summary cache read key={}: {}", key, e.getMessage());
+            return Optional.empty();
         }
-        return Optional.empty();
     }
 
     public void deleteCache(String userId, TimeInterval interval, String portfolioId) {
@@ -76,7 +75,8 @@ public class PortfolioSummaryMongoService {
     }
 
     private String buildKey(String userId, TimeInterval interval, String portfolioId) {
-        String intervalCode = interval != null ? interval.getCode() : "default";
+        // Match Redis portPart/interval (OVERALL and null -> "all").
+        String intervalCode = interval != null ? interval.getCode() : "all";
         String portPart = (portfolioId != null && !portfolioId.trim().isEmpty()) ? portfolioId : "all";
         return userId + ":" + portPart + ":" + intervalCode;
     }

@@ -10,6 +10,16 @@ import java.util.UUID;
 public interface PortfolioService {
     List<PortfolioModelV1> getPortfoliosByUserId(String userId);
     PortfolioModelV1 getPortfolioById(UUID id);
+
+    /**
+     * Resolve the book the UI shows. {@code publicId} may be the Mongo {@code _id}
+     * or the name-based UUID {@link com.am.common.amcommondata.mapper.PortfolioMapper}
+     * exposes when {@code _id} is not a UUID.
+     */
+    PortfolioModelV1 findByOwnerAndPublicId(String ownerId, UUID publicId);
+
+    boolean deleteByOwnerAndPublicId(String ownerId, UUID publicId);
+
     void deletePortfolioByIdAndOwner(String id, String owner);
     PortfolioModelV1 createPortfolio(PortfolioModelV1 portfolio);
     PortfolioModelV1 createBasketPortfolio(PortfolioModelV1 portfolio);
@@ -28,6 +38,12 @@ public interface PortfolioService {
 
     /** Soft-delete: set {@link PortfolioKind#DELETED}. No-op if missing or wrong owner. */
     void softDeletePortfolio(String id, String owner);
+
+    /**
+     * Restore a soft-deleted personal DEMO (or refresh an active DEMO) to {@link PortfolioKind#DEMO}
+     * with assets copied from {@code template}. No-op / null if missing or wrong owner.
+     */
+    PortfolioModelV1 restoreSoftDeletedAsDemo(String id, String owner, PortfolioModelV1 template);
 
     /**
      * Replace one Option A class list (bonds | commodities | cash) on a BROKER portfolio.

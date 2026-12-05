@@ -56,18 +56,43 @@ public class PortfolioTopMoversProvider extends AbstractPortfolioAnalyticsProvid
             this::createEmptyResponse,
             (portfolio, portfolioSymbols, marketData) -> {
                 Map<String, String> symbolSectors = new HashMap<>();
+                Map<String, Double> symbolToQuantity = new HashMap<>();
+                Map<String, Double> symbolToInvested = new HashMap<>();
                 if (portfolio.getEquityModels() != null) {
                     for (com.am.common.amcommondata.model.asset.equity.EquityModel model : portfolio.getEquityModels()) {
                         String symbol = model.getSymbol();
-                        if (symbol != null && !symbol.trim().isEmpty()) {
-                            String sector = (model.getSector() != null && !model.getSector().trim().isEmpty() && !model.getSector().trim().equals("-"))
+                        if (symbol == null || symbol.trim().isEmpty()) {
+                            continue;
+                        }
+                        String sector = (model.getSector() != null && !model.getSector().trim().isEmpty() && !model.getSector().trim().equals("-"))
                                 ? model.getSector().trim() : "Unknown";
-                            symbolSectors.put(symbol, sector);
+                        symbolSectors.put(symbol, sector);
+                        double qty = model.getQuantity() != null ? model.getQuantity() : 0.0;
+                        if (qty > 0) {
+                            symbolToQuantity.merge(symbol, qty, Double::sum);
+                        }
+                        Double invested = model.getInvestmentValue();
+                        if (invested == null || invested <= 0) {
+                            Double avg = model.getAvgBuyingPrice();
+                            if (avg != null && avg > 0 && qty > 0) {
+                                invested = avg * qty;
+                            }
+                        }
+                        if (invested != null && invested > 0) {
+                            symbolToInvested.merge(symbol, invested, Double::sum);
                         }
                     }
                 }
-                
-                return TopMoverUtils.buildTopMoversResponse(portfolioSymbols, marketData, limit, portfolioId, true, symbolSectors);
+
+                return TopMoverUtils.buildTopMoversResponse(
+                        portfolioSymbols,
+                        marketData,
+                        limit,
+                        portfolioId,
+                        true,
+                        symbolSectors,
+                        symbolToQuantity,
+                        symbolToInvested);
             }
         );
     }

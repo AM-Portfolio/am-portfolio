@@ -12,6 +12,8 @@ public enum BrokerType {
     FYERS("Fyers"),
     HDFC("HDFC"),
     CDSL("CDSL"),
+    // Email-imported book already stored in Mongo as brokerType EMAIL.
+    EMAIL("Email"),
     // Named CAS demat book; UI label is portfolio.name (Mirae/Finwizard), not this code.
     CAS_DEMAT("Demat"),
     NPS("NPS");

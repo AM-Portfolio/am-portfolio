@@ -4,8 +4,6 @@ vault:
       mappings:
         JWT_SECRET: "JWT_SECRET"
         INTERNAL_SECRET_KEY: "SECRET_KEY"
-    portfolio:
-      # No mappings needed, defaults to dump-all uppercased
     parser:
       mappings:
         ETF_API_URL: "URL"
@@ -35,13 +33,9 @@ vault:
         KAFKA_JAAS_CONFIG: "__jaas__"
     redis:
       mappings:
-        SPRING_DATA_REDIS_HOST: "host"
-        SPRING_DATA_REDIS_PASSWORD: "password"
-        SPRING_DATA_REDIS_PORT: "port"
-        SPRING_DATA_REDIS_USERNAME: "username"
         REDIS_HOSTNAME: "host"
-        REDIS_PASSWORD: "password"
         REDIS_PORT: "port"
+        REDIS_PASSWORD: "password"
         REDIS_USERNAME: "username"
     identity-oidc:
       mappings:

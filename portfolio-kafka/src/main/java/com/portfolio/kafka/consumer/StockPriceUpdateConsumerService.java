@@ -10,15 +10,18 @@ import org.springframework.stereotype.Service;
 import com.portfolio.model.events.StockPriceUpdateEvent;
 import com.am.common.amcommondata.document.price.StockPriceDocument;
 import com.am.common.amcommondata.service.price.StockPriceMongoService;
+import com.portfolio.model.market.MarketData;
 import com.portfolio.model.util.SymbolResolver;
 import com.portfolio.redis.service.PortfolioMarketDataRedisService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
-import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -32,28 +35,99 @@ public class StockPriceUpdateConsumerService {
     private final ObjectMapper objectMapper;
     private final StockPriceMongoService stockPriceMongoService;
     private final com.am.common.amcommondata.service.price.StockPriceHistoryMongoService stockPriceHistoryMongoService;
-    
+
     @Qualifier("historyWriterExecutor")
     private final Executor historyWriterExecutor;
 
     private final org.springframework.beans.factory.ObjectProvider<com.portfolio.redis.session.CashSessionClock> cashSessionClock;
+    private final org.springframework.beans.factory.ObjectProvider<PortfolioMarketDataRedisService> marketDataRedis;
+    private final org.springframework.beans.factory.ObjectProvider<com.portfolio.marketdata.service.MarketDataService> marketDataService;
+
+    @org.springframework.beans.factory.annotation.Value("${KAFKA_STOCK_AUDIT_SYMBOLS:}")
+    private String auditSymbolsCsv;
+
+    private volatile java.util.Set<String> auditSymbols;
+
+    private static final long PRIOR_SESSION_TTL_MS = 10 * 60 * 1000L;
+    private static final int PRIOR_SESSION_CACHE_MAX = 64;
+    private static final int REJECT_SAMPLE_LIMIT = 3;
+
+    private record CachedPrior(java.time.LocalDate date, long expiresAtMs) {
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<String, CachedPrior> priorSessionCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private java.time.LocalDate expectedPriorSession(ZonedDateTime quoteTimeIst) {
+        String key = quoteTimeIst.toLocalDate()
+                + (PreviousCloseSession.sessionStarted(quoteTimeIst) ? "/live" : "/pre");
+        long now = System.currentTimeMillis();
+        CachedPrior cached = priorSessionCache.get(key);
+        if (cached != null && cached.expiresAtMs() > now) {
+            return cached.date();
+        }
+        com.portfolio.redis.session.CashSessionClock clock = cashSessionClock != null
+                ? cashSessionClock.getIfAvailable()
+                : null;
+        java.time.LocalDate prior;
+        try {
+            prior = clock != null
+                    ? clock.priorSessionDateAt(quoteTimeIst)
+                    : PreviousCloseSession.weekdayPriorSession(quoteTimeIst);
+        } catch (Exception e) {
+            log.warn("[PrevClose] calendar prior-session lookup failed, using weekday fallback: {}", e.getMessage());
+            prior = PreviousCloseSession.weekdayPriorSession(quoteTimeIst);
+        }
+        if (priorSessionCache.size() >= PRIOR_SESSION_CACHE_MAX) {
+            priorSessionCache.clear();
+        }
+        priorSessionCache.put(key, new CachedPrior(prior, now + PRIOR_SESSION_TTL_MS));
+        return prior;
+    }
+
+    private PreviousCloseSession.Verdict previousCloseVerdict(
+            StockPriceUpdateEvent.StockPriceData sd, ZonedDateTime quoteTimeIst) {
+        if (sd.getPreviousClose() == null || sd.getPreviousCloseDate() == null) {
+            return PreviousCloseSession.Verdict.UNVERIFIED;
+        }
+        return PreviousCloseSession.check(sd.getPreviousCloseDate(), expectedPriorSession(quoteTimeIst));
+    }
+
+    private boolean isAudited(String symbol) {
+        java.util.Set<String> cached = auditSymbols;
+        if (cached == null) {
+            cached = auditSymbolsCsv == null || auditSymbolsCsv.isBlank()
+                    ? java.util.Set.of()
+                    : java.util.Arrays.stream(auditSymbolsCsv.split(","))
+                            .map(String::trim)
+                            .filter(s -> !s.isEmpty())
+                            .map(s -> s.toUpperCase(java.util.Locale.ROOT))
+                            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+            auditSymbols = cached;
+        }
+        return !cached.isEmpty() && cached.contains(symbol.toUpperCase(java.util.Locale.ROOT));
+    }
 
     public StockPriceUpdateConsumerService(
             ObjectMapper objectMapper,
             StockPriceMongoService stockPriceMongoService,
             com.am.common.amcommondata.service.price.StockPriceHistoryMongoService stockPriceHistoryMongoService,
             @Qualifier("historyWriterExecutor") Executor historyWriterExecutor,
-            org.springframework.beans.factory.ObjectProvider<com.portfolio.redis.session.CashSessionClock> cashSessionClock) {
+            org.springframework.beans.factory.ObjectProvider<com.portfolio.redis.session.CashSessionClock> cashSessionClock,
+            org.springframework.beans.factory.ObjectProvider<PortfolioMarketDataRedisService> marketDataRedis,
+            org.springframework.beans.factory.ObjectProvider<com.portfolio.marketdata.service.MarketDataService> marketDataService) {
         this.objectMapper = objectMapper;
         this.stockPriceMongoService = stockPriceMongoService;
         this.stockPriceHistoryMongoService = stockPriceHistoryMongoService;
         this.historyWriterExecutor = historyWriterExecutor;
         this.cashSessionClock = cashSessionClock;
+        this.marketDataRedis = marketDataRedis;
+        this.marketDataService = marketDataService;
     }
 
     private boolean isMarketHours() {
-        com.portfolio.redis.session.CashSessionClock clock =
-                cashSessionClock != null ? cashSessionClock.getIfAvailable() : null;
+        com.portfolio.redis.session.CashSessionClock clock = cashSessionClock != null
+                ? cashSessionClock.getIfAvailable()
+                : null;
         if (clock != null) {
             return clock.isCashOpen();
         }
@@ -61,53 +135,95 @@ public class StockPriceUpdateConsumerService {
                 ZonedDateTime.now(ZoneId.of("Asia/Kolkata")));
     }
 
-    @KafkaListener(topics = "${app.kafka.stock.topic:${app.kafka.stock.consumer.topic:am-stock-price-update}}", 
-                  groupId = "${app.kafka.stock.consumer.id:am-stock-group.v2}",
-                  containerFactory = "kafkaListenerContainerFactory")
-    public void consume(String message, Acknowledgment acknowledgment) {
-        try {
-            log.info("Received stock price update message: {}", message);
-            
-            StockPriceUpdateEvent event = objectMapper.readValue(message, StockPriceUpdateEvent.class);
-            log.info("Converted to stock price event: {}", event);
-            
-            processStockPriceUpdate(event);
-            
+    @KafkaListener(topics = "${app.kafka.stock.topic:${app.kafka.stock.consumer.topic:am-stock-price-update}}", groupId = "${app.kafka.stock.consumer.id:am-stock-group.v2}", containerFactory = "stockPriceBatchKafkaListenerContainerFactory")
+    public void consumeBatch(List<String> messages, Acknowledgment acknowledgment) {
+        if (messages == null || messages.isEmpty()) {
             if (acknowledgment != null) {
                 acknowledgment.acknowledge();
             }
-            log.info("Stock price update processed and acknowledged successfully");
-        } catch (Exception e) {
-            log.error("Failed to process stock price update message: {}. Error: {}", message, e.getMessage(), e);
-            if (acknowledgment != null) {
-                acknowledgment.nack(java.time.Duration.ofSeconds(5));
-                log.info("Message nacked and will be retried");
-            }
+            return;
         }
-    }
+        try {
+            Map<String, StockPriceDocument> latestBySymbol = new java.util.LinkedHashMap<>();
+            long nowMs = System.currentTimeMillis();
+            LocalDateTime nowDt = LocalDateTime.now();
+            ZonedDateTime nowIst = ZonedDateTime.now(PreviousCloseSession.IST);
+            int parseErrors = 0;
+            int prevVerified = 0;
+            int prevUnverified = 0;
+            List<String> rejectedSamples = new java.util.ArrayList<>();
+            int prevRejected = 0;
 
-    private void processStockPriceUpdate(StockPriceUpdateEvent event) {
-        if (event != null && event.getData() != null && !event.getData().isEmpty()) {
-            List<StockPriceDocument> docs = new java.util.ArrayList<>();
-            for (StockPriceUpdateEvent.StockPriceData sd : event.getData()) {
-                if (sd != null && sd.getSymbol() != null) {
-                    StockPriceDocument doc = StockPriceDocument.builder()
-                        .symbol(cleanSymbol(sd.getSymbol()))
-                        .lastPrice(sd.getLastPrice())
-                        .previousClose(sd.getPreviousClose())
-                        .openPrice(sd.getOpen())
-                        .highPrice(sd.getDayHigh())
-                        .lowPrice(sd.getDayLow())
-                        .timestamp(System.currentTimeMillis())
-                        .updatedAt(LocalDateTime.now())
-                        .build();
-                    docs.add(doc);
+            for (String message : messages) {
+                if (message == null || message.isBlank()) {
+                    continue;
+                }
+                log.debug("Received stock price update message: {}", message);
+                try {
+                    StockPriceUpdateEvent event = objectMapper.readValue(message, StockPriceUpdateEvent.class);
+                    if (event == null || event.getData() == null || event.getData().isEmpty()) {
+                        continue;
+                    }
+                    for (StockPriceUpdateEvent.StockPriceData sd : event.getData()) {
+                        if (sd == null || sd.getSymbol() == null) {
+                            continue;
+                        }
+                        String sym = cleanSymbol(sd.getSymbol());
+                        if (sym == null || sym.isBlank()) {
+                            continue;
+                        }
+                        ZonedDateTime quoteTime = PreviousCloseSession.quoteTimeIst(sd.getTime(), event.getTimestamp(),
+                                nowIst);
+                        PreviousCloseSession.Verdict verdict = previousCloseVerdict(sd, quoteTime);
+                        if (isAudited(sym)) {
+                            log.info("[PriceAudit] symbol={} lastPrice={} previousClose={} previousCloseDate={} "
+                                    + "quoteTimeIst={} verdict={} change={} changePercent={}",
+                                    sym, sd.getLastPrice(), sd.getPreviousClose(), sd.getPreviousCloseDate(),
+                                    quoteTime, verdict, sd.getChange(), sd.getChangePercent());
+                        }
+                        boolean usePrev = verdict != PreviousCloseSession.Verdict.REJECTED;
+                        switch (verdict) {
+                            case VERIFIED -> prevVerified++;
+                            case UNVERIFIED -> prevUnverified++;
+                            case REJECTED -> {
+                                prevRejected++;
+                                if (rejectedSamples.size() < REJECT_SAMPLE_LIMIT) {
+                                    rejectedSamples.add(sym + "(prevCloseDate=" + sd.getPreviousCloseDate()
+                                            + ",expected=" + expectedPriorSession(quoteTime) + ")");
+                                }
+                            }
+                        }
+                        java.time.LocalDate prevDate = verdict == PreviousCloseSession.Verdict.VERIFIED
+                                ? PreviousCloseSession.parseSessionDate(sd.getPreviousCloseDate())
+                                : null;
+                        StockPriceDocument doc = StockPriceDocument.builder()
+                                .symbol(sym)
+                                .lastPrice(sd.getLastPrice())
+                                .previousClose(usePrev ? sd.getPreviousClose() : null)
+                                .previousCloseDate(prevDate != null ? prevDate.toString() : null)
+                                .openPrice(sd.getOpen())
+                                .highPrice(sd.getDayHigh())
+                                .lowPrice(sd.getDayLow())
+                                .change(usePrev ? sd.getChange() : null)
+                                .changePercent(usePrev ? sd.getChangePercent() : null)
+                                .exchange(sd.getExchange())
+                                .timestamp(nowMs)
+                                .updatedAt(nowDt)
+                                .build();
+                        latestBySymbol.put(sym, doc);
+                    }
+                } catch (Exception parseEx) {
+                    parseErrors++;
+                    log.warn("Skipping malformed stock price message: {}", parseEx.getMessage());
                 }
             }
-            if (!docs.isEmpty()) {
+
+            if (!latestBySymbol.isEmpty()) {
+                List<StockPriceDocument> docs = new java.util.ArrayList<>(latestBySymbol.values());
+                // Refresh Redis and L1 caches before Mongo write so transient DB timeouts never stall live/last prices.
+                boolean redisOk = cacheTicksInRedis(docs);
                 stockPriceMongoService.saveAll(docs);
-                
-                // HISTORY WRITE — fire-and-forget, market hours only, never blocks consumer
+
                 if (isMarketHours()) {
                     final List<StockPriceDocument> snapshot = List.copyOf(docs);
                     CompletableFuture.runAsync(() -> {
@@ -118,8 +234,69 @@ public class StockPriceUpdateConsumerService {
                         }
                     }, historyWriterExecutor);
                 }
+                if (prevRejected > 0) {
+                    log.warn("[PrevClose] rejected previousClose (date mismatch) count={} samples={}",
+                            prevRejected, rejectedSamples);
+                }
+                log.debug("[LivePrice] Batch processed msgs={} uniqueSymbols={} redisOk={} parseErrors={} "
+                        + "prevVerified={} prevUnverified={} prevRejected={}",
+                        messages.size(), docs.size(), redisOk, parseErrors,
+                        prevVerified, prevUnverified, prevRejected);
+            }
+
+            if (acknowledgment != null) {
+                acknowledgment.acknowledge();
+            }
+        } catch (Exception e) {
+            log.error("Failed to process stock price batch (size={}): {}", messages.size(), e.getMessage(), e);
+            if (acknowledgment != null) {
+                acknowledgment.nack(0, java.time.Duration.ofSeconds(5));
             }
         }
+    }
+
+    private boolean cacheTicksInRedis(List<StockPriceDocument> docs) {
+        PortfolioMarketDataRedisService redis = marketDataRedis != null ? marketDataRedis.getIfAvailable() : null;
+        if (docs == null || docs.isEmpty()) {
+            return false;
+        }
+        Instant now = Instant.now();
+        Map<String, MarketData> batch = new HashMap<>();
+        for (StockPriceDocument doc : docs) {
+            if (doc == null || doc.getSymbol() == null || doc.getLastPrice() == null) {
+                continue;
+            }
+            double last = doc.getLastPrice();
+            double open = doc.getOpenPrice() != null ? doc.getOpenPrice() : last;
+            double high = doc.getHighPrice() != null ? doc.getHighPrice() : last;
+            double low = doc.getLowPrice() != null ? doc.getLowPrice() : last;
+            double close = doc.getPreviousClose() != null ? doc.getPreviousClose() : last;
+            MarketData md = MarketData.fromOhlc(doc.getSymbol(), 0L, last, open, high, low, close);
+            md.setPreviousClose(doc.getPreviousClose());
+            md.setTimestamp(now);
+            batch.put(doc.getSymbol(), md);
+        }
+        if (batch.isEmpty()) {
+            return false;
+        }
+        boolean redisOk = false;
+        if (redis != null) {
+            try {
+                redisOk = redis.cacheMarketData(batch);
+            } catch (Exception e) {
+                log.warn("[LivePrice] Redis quote warm failed: {}", e.getMessage());
+            }
+        }
+        // Always refresh in-pod L1 cache so holdings/overview see fresh ticks even if
+        // Redis is degraded
+        com.portfolio.marketdata.service.MarketDataService mdService = marketDataService != null
+                ? marketDataService.getIfAvailable()
+                : null;
+        if (mdService != null) {
+            mdService.refreshLocalCache(batch);
+            log.debug("[L1Sync] Refreshed L1 cache for {} symbols", batch.size());
+        }
+        return redisOk;
     }
 
     String cleanSymbol(String symbol) {

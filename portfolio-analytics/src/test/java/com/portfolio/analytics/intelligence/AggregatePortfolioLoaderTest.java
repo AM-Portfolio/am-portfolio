@@ -2,11 +2,13 @@ package com.portfolio.analytics.intelligence;
 
 import com.am.common.amcommondata.model.PortfolioModelV1;
 import com.am.common.amcommondata.service.PortfolioService;
+import com.portfolio.redis.service.PortfolioSummaryRedisService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.ObjectProvider;
 
 import java.util.List;
 import java.util.UUID;
@@ -14,6 +16,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -27,11 +30,16 @@ class AggregatePortfolioLoaderTest {
     @Mock
     private AggregatePortfolioFactory aggregatePortfolioFactory;
 
+    @Mock
+    private ObjectProvider<PortfolioSummaryRedisService> portfolioSummaryRedis;
+
     private AggregatePortfolioLoader loader;
 
     @BeforeEach
     void setUp() {
-        loader = new AggregatePortfolioLoader(portfolioService, aggregatePortfolioFactory);
+        lenient().when(portfolioSummaryRedis.getIfAvailable()).thenReturn(null);
+        loader = new AggregatePortfolioLoader(
+                portfolioService, aggregatePortfolioFactory, portfolioSummaryRedis);
     }
 
     @Test

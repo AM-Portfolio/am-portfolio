@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import com.am.common.amcommondata.model.PortfolioModelV1;
 import com.am.common.amcommondata.model.asset.AssetModel;
 import com.am.common.amcommondata.model.asset.equity.EquityModel;
+import com.am.common.amcommondata.model.enums.BrokerType;
 import com.am.common.amcommondata.model.enums.PortfolioKind;
 import com.portfolio.model.portfolio.EquityHoldings;
 import com.portfolio.model.portfolio.PortfolioHoldings;
@@ -160,18 +161,20 @@ public class PortfolioHoldingsMapper {
      */
     private Map<String, EquityHoldings> processPortfolios(List<PortfolioModelV1> portfolios) {
         Map<String, EquityHoldings> equityHoldingsMap = new HashMap<>();
-        // One ledger aggregation per broker portfolio — never N+1 per ISIN.
-        Map<String, Map<String, Double>> allocationsByPortfolio = new HashMap<>();
-        for (PortfolioModelV1 portfolio : portfolios) {
-            if (portfolio.getId() != null && PortfolioKind.isBroker(portfolio.getPortfolioKind())) {
-                allocationsByPortfolio.put(
-                        portfolio.getId().toString(),
-                        allocationLedgerService.getActiveAllocationsMap(portfolio.getId().toString()));
-            }
-        }
+        // Single batched ledger lookup across all broker books — avoids N sequential
+        // aggregations.
+        List<String> brokerIds = portfolios.stream()
+                .filter(p -> p != null && p.getId() != null && PortfolioKind.isBroker(p.getPortfolioKind()))
+                .map(p -> p.getId().toString())
+                .distinct()
+                .toList();
+        Map<String, Map<String, Double>> allocationsByPortfolio = brokerIds.isEmpty()
+                ? Map.of()
+                : allocationLedgerService.getActiveAllocationsByPortfolios(brokerIds);
 
         for (PortfolioModelV1 portfolio : portfolios) {
-            if (portfolio.getEquityModels() == null) continue;
+            if (portfolio.getEquityModels() == null)
+                continue;
 
             for (EquityModel equity : portfolio.getEquityModels()) {
                 // Prefer ISIN identity when present so poisoned tickers (RECLTD on many INF*
@@ -196,17 +199,22 @@ public class PortfolioHoldingsMapper {
                 if (equity.getInvestmentValue() != null && equity.getInvestmentValue() > 0) {
                     addedCost = equity.getInvestmentValue();
                 } else if (equity.getAvgBuyingPrice() != null
-                        && !looksLikeInventedCasCost(equity)) {
+                        && !looksLikeInventedCasCost(equity, portfolio.getBrokerType())) {
                     addedCost = equity.getAvgBuyingPrice() * addedQty;
                 }
 
                 // If this is the first time we're seeing this identity, create a new holding
                 if (!equityHoldingsMap.containsKey(key)) {
-                    EquityHoldings holdings = equityHoldingsMapper.toEquityHoldings(equity);
-                    // Keep scheme-MF rows on ISIN so clients do not re-collapse poisoned tickers.
+                    EquityHoldings holdings = equityHoldingsMapper.toEquityHoldings(equity, portfolio.getBrokerType());
+                    // Scheme MF: provisional Symbol=ISIN for quote filtering; identity is always
+                    // the ISIN key. PortfolioCalculator.applySchemeMfDisplayLabels rewrites
+                    // Symbol/name for the API response without touching Mongo book keys.
                     if (com.portfolio.model.portfolio.HoldingInstrumentClassifier.mustKeepIsinBookKey(
                             equity.getAssetClass(), symbol, equity.getIsin(), equity.getName())) {
                         holdings.setSymbol(key);
+                        if (holdings.getIsin() == null || holdings.getIsin().isBlank()) {
+                            holdings.setIsin(key);
+                        }
                     }
 
                     holdings.setPortfolioId(portfolio.getId() != null ? portfolio.getId().toString() : null);
@@ -235,9 +243,11 @@ public class PortfolioHoldingsMapper {
                         double raw = mergedQty;
                         existing.setRawQuantity(raw);
                         existing.setAllocatedQuantity(
-                                (existing.getAllocatedQuantity() != null ? existing.getAllocatedQuantity() : 0) + alloc);
+                                (existing.getAllocatedQuantity() != null ? existing.getAllocatedQuantity() : 0)
+                                        + alloc);
                         double available = Math.max(0.0, raw - (existing.getAllocatedQuantity() != null
-                                ? existing.getAllocatedQuantity() : 0));
+                                ? existing.getAllocatedQuantity()
+                                : 0));
                         existing.setAvailableQuantity(available);
                         existing.setAllocationNote(buildAllocationNote(alloc));
                     }
@@ -268,7 +278,7 @@ public class PortfolioHoldingsMapper {
             holdings.setAllocationNote(buildAllocationNote(alloc));
             if (available > 0
                     && equity.getAvgBuyingPrice() != null
-                    && !looksLikeInventedCasCost(equity)) {
+                    && !looksLikeInventedCasCost(equity, portfolio.getBrokerType())) {
                 holdings.setInvestmentCost(equity.getAvgBuyingPrice() * available);
             }
         } else {
@@ -299,11 +309,20 @@ public class PortfolioHoldingsMapper {
     }
 
     /**
-     * Older CDSL wire wrote {@code avgBuyingPrice = currentPrice} when CAS had no cost.
+     * Older CDSL / CAS_DEMAT wire wrote {@code avgBuyingPrice = currentPrice} when
+     * CAS had no cost.
      * That is not a real basis — treat as unknown so summary stays balance-centric.
+     * Real broker books (Zerodha, Groww, …) keep avg even when it equals LTP (day-0
+     * / mark).
      */
-    static boolean looksLikeInventedCasCost(com.am.common.amcommondata.model.asset.equity.EquityModel equity) {
+    static boolean looksLikeInventedCasCost(
+            com.am.common.amcommondata.model.asset.equity.EquityModel equity,
+            BrokerType brokerType) {
         if (equity == null) {
+            return false;
+        }
+        // Only CAS-style books invent avg=LTP; never strip Zerodha/family broker cost.
+        if (brokerType != BrokerType.CDSL && brokerType != BrokerType.CAS_DEMAT) {
             return false;
         }
         if (equity.getInvestmentValue() != null && equity.getInvestmentValue() > 0) {

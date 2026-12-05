@@ -28,7 +28,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
- * Shared ETF load + enrichment with L1 (always-on in-pod) and optional L2 Redis.
+ * Shared ETF load + enrichment with L1 (always-on in-pod) and optional L2
+ * Redis.
  * Redis is fail-open: misses or failures fall through to live path.
  */
 @Service
@@ -43,7 +44,10 @@ public class EnrichedEtfService {
     @Value("${basket.cache.etf-ttl-seconds:86400}")
     private long etfL1TtlSeconds;
 
-    /** When true with discoverFastPath, skip 5Y weekly hist; miss path uses one monthly 5Y ALL. */
+    /**
+     * When true with discoverFastPath, skip 5Y weekly hist; miss path uses one
+     * monthly 5Y ALL.
+     */
     @Value("${basket.opportunities.discover-skip-perf-hist:true}")
     private boolean discoverSkipPerfHist;
 
@@ -60,6 +64,10 @@ public class EnrichedEtfService {
         this.basketCatalogService = basketCatalogService;
         this.performanceEnricher = performanceEnricher;
     }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.beans.factory.annotation.Qualifier("taskExecutor")
+    private java.util.concurrent.Executor waveExecutor;
 
     @PostConstruct
     void initL1() {
@@ -161,7 +169,8 @@ public class EnrichedEtfService {
     }
 
     /**
-     * @param discoverFastPath when true, skip holdings enrich + weekly hist; miss path fills
+     * @param discoverFastPath when true, skip holdings enrich + weekly hist; miss
+     *                         path fills
      *                         1Y/3Y/5Y + spark from one 5Y monthly ALL wave.
      */
     public Map<String, EtfData> getEnrichedEtfsBatch(List<String> queries, boolean discoverFastPath) {
@@ -269,7 +278,8 @@ public class EnrichedEtfService {
         boolean ranEnrich = false;
         if (!allHoldings.isEmpty()) {
             double cov = isinCoverage(allHoldings);
-            // Discover skips batch-search only when parser already supplied ISINs for match.
+            // Discover skips batch-search only when parser already supplied ISINs for
+            // match.
             if (discoverFastPath && cov >= 0.5) {
                 log.info("basket.opp.stage=enrich skipped=true reason=discoverFastPath isinCoverage={} holdings={}",
                         String.format(Locale.ROOT, "%.2f", cov), allHoldings.size());
@@ -344,7 +354,7 @@ public class EnrichedEtfService {
             overlayPerformanceFromL1(toFill);
             return;
         }
-        CompletableFuture.runAsync(() -> {
+        Runnable task = () -> {
             try {
                 performanceEnricher.fillDiscoverWave(toFill, 60_000L);
                 for (EtfData repaired : toFill) {
@@ -359,7 +369,12 @@ public class EnrichedEtfService {
             } finally {
                 discoverWaves.remove(waveKey, created);
             }
-        });
+        };
+        if (waveExecutor != null) {
+            CompletableFuture.runAsync(task, waveExecutor);
+        } else {
+            CompletableFuture.runAsync(task);
+        }
         try {
             created.get(wait, TimeUnit.MILLISECONDS);
         } catch (Exception e) {
@@ -427,12 +442,17 @@ public class EnrichedEtfService {
         return (double) ok / holdings.size();
     }
 
-    /** Empty parser stubs must not poison L1/L2 or Discover stays at 0 held forever. */
+    /**
+     * Empty parser stubs must not poison L1/L2 or Discover stays at 0 held forever.
+     */
     static boolean hasUsableHoldings(EtfData data) {
         return data != null && data.getHoldings() != null && !data.getHoldings().isEmpty();
     }
 
-    /** Discover match is ISIN-based — reject cache entries that lack constituent ISINs. */
+    /**
+     * Discover match is ISIN-based — reject cache entries that lack constituent
+     * ISINs.
+     */
     static boolean hasMatchReadyHoldings(EtfData data) {
         return hasUsableHoldings(data) && isinCoverage(data.getHoldings()) >= 0.5;
     }
