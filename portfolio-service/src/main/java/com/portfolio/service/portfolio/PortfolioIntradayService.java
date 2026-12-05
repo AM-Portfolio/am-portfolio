@@ -37,10 +37,10 @@ public class PortfolioIntradayService {
     private final PortfolioSnapshotService snapshotService;
     private final PortfolioHoldingsService holdingsService;
     private final MarketDataService marketDataService;
-    
+
     @org.springframework.lang.Nullable
     private final PortfolioIntradayRedisService intradayRedisService;
-    
+
     private final PortfolioDocumentRepository portfolioDocumentRepository;
 
     @org.springframework.lang.Nullable
@@ -64,6 +64,13 @@ public class PortfolioIntradayService {
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     private static final LocalTime MARKET_OPEN = LocalTime.of(9, 15);
     private static final LocalTime MARKET_CLOSE = LocalTime.of(15, 30);
+    private static final long INTRADAY_L1_TTL_MS = 60_000L;
+
+    private record IntradayL1(List<IntradayDataPoint> points, long expiresAtMs) {
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<String, IntradayL1> intradayL1 = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<List<IntradayDataPoint>>> intradayInFlight = new java.util.concurrent.ConcurrentHashMap<>();
 
     public List<IntradayDataPoint> getIntraday(String userId, String portfolioId) {
         return getIntraday(userId, portfolioId, null);
@@ -82,13 +89,47 @@ public class PortfolioIntradayService {
                 && !persona.isBlank()) {
             cachePortfolioId = "all:" + persona.trim();
         }
+        String flightKey = userId + "|" + (cachePortfolioId != null ? cachePortfolioId : "all");
+
+        IntradayL1 l1 = intradayL1.get(flightKey);
+        if (l1 != null && l1.expiresAtMs() > System.currentTimeMillis()) {
+            return l1.points();
+        }
+
+        java.util.concurrent.CompletableFuture<List<IntradayDataPoint>> created = new java.util.concurrent.CompletableFuture<>();
+        var existing = intradayInFlight.putIfAbsent(flightKey, created);
+        if (existing != null) {
+            try {
+                return existing.join();
+            } catch (Exception ignored) {
+                // fall through
+            }
+        }
+        try {
+            List<IntradayDataPoint> computed = computeIntraday(userId, portfolioId, persona, cachePortfolioId, today,
+                    nowIST, marketOpen);
+            intradayL1.put(flightKey, new IntradayL1(computed, System.currentTimeMillis() + INTRADAY_L1_TTL_MS));
+            created.complete(computed);
+            return computed;
+        } catch (RuntimeException ex) {
+            created.completeExceptionally(ex);
+            throw ex;
+        } finally {
+            intradayInFlight.remove(flightKey, created);
+        }
+    }
+
+    private List<IntradayDataPoint> computeIntraday(
+            String userId, String portfolioId, String persona, String cachePortfolioId,
+            LocalDate today, LocalTime nowIST, boolean marketOpen) {
 
         // ── CACHE CHECK ───────────────────────────────────────────────────────────
         Optional<List<IntradayDataPoint>> cached = Optional.empty();
         if (intradayRedisService != null) {
             cached = intradayRedisService.getIntradayData(userId, cachePortfolioId);
             if (cached.isPresent()) {
-                log.info("[Intraday] Serving intraday chart from cache for user={}, portfolioId={}", userId, cachePortfolioId);
+                log.info("[Intraday] Serving intraday chart from cache for user={}, portfolioId={}", userId,
+                        cachePortfolioId);
                 return cached.get();
             }
         }
@@ -96,8 +137,8 @@ public class PortfolioIntradayService {
         // ── STEP 1 & 2: Get LIVE Holdings and compute baseline ──────────────
         // For Intraday (1D), the portfolio is exactly what the user holds right now.
         PortfolioHoldings liveHoldings = (portfolioId == null || portfolioId.trim().isEmpty())
-            ? holdingsService.getPortfolioHoldings(userId, TimeInterval.ONE_DAY, true, persona)
-            : holdingsService.getPortfolioHoldings(userId, portfolioId, TimeInterval.ONE_DAY, true);
+                ? holdingsService.getPortfolioHoldings(userId, TimeInterval.ONE_DAY, true, persona)
+                : holdingsService.getPortfolioHoldings(userId, portfolioId, TimeInterval.ONE_DAY, true);
 
         double liveTotalValue = 0.0;
         double liveTodayGainLoss = 0.0;
@@ -121,7 +162,7 @@ public class PortfolioIntradayService {
                         }
                     }
                 }
-                
+
                 double holdingValue = 0.0;
                 if (h.getCurrentValue() != null) {
                     holdingValue = h.getCurrentValue();
@@ -134,7 +175,7 @@ public class PortfolioIntradayService {
                 if (h.getPortfolioId() != null && !h.getPortfolioId().isBlank() && holdingValue != 0.0) {
                     liveValueByPortfolio.merge(h.getPortfolioId(), holdingValue, Double::sum);
                 }
-                
+
                 if (h.getTodayGainLoss() != null) {
                     liveTodayGainLoss += h.getTodayGainLoss();
                     if (h.getPortfolioId() != null && !h.getPortfolioId().isBlank()) {
@@ -144,7 +185,8 @@ public class PortfolioIntradayService {
             }
         }
 
-        // When cash is closed, quotes often omit day P&L — rebuild session baseline from hist priorClose
+        // When cash is closed, quotes often omit day P&L — rebuild session baseline
+        // from hist priorClose
         // so the chart end % matches Today's card (not a flat 0% LTP line).
         if (!marketOpen && Math.abs(liveTodayGainLoss) < 0.005
                 && liveHoldings != null
@@ -167,36 +209,71 @@ public class PortfolioIntradayService {
                     baselineWealth,
                     baselineWealth,
                     false,
-                    portfolioEntries(qtyByPortfolio, nameByPortfolio, liveValueByPortfolio, todayGlByPortfolio, Map.of())));
+                    portfolioEntries(qtyByPortfolio, nameByPortfolio, liveValueByPortfolio, todayGlByPortfolio,
+                            Map.of())));
         }
 
-        // ── STEP 3: Fetch 1D OHLC candles (always — market rolls holiday/weekend) ──
-        List<String> symbols = new ArrayList<>(symbolQty.keySet());
-        com.portfolio.marketdata.model.HistoricalChartsResponse chartResponse = null;
-        LocalDate sessionDate = resolveSessionDate(today, nowIST, marketOpen);
-        log.info("[Intraday] Session date={} marketOpen={} (today={})", sessionDate, marketOpen, today);
-
-        // Always fetch 1D candles — market-data resolves last trading day when cash is closed.
-        // Dense grid / flat LTP seed is applied in STEP 4.5 when the series is empty.
-        try {
-            chartResponse = marketDataService.getHistoricalCharts(symbols, "1D");
-            if (chartResponse != null && chartResponse.getData() != null) {
-                int totalParsed = chartResponse.getData().values().stream()
-                        .filter(hd -> hd != null && hd.getDataPoints() != null)
-                        .mapToInt(hd -> hd.getDataPoints().size())
-                        .sum();
-                log.info("[Intraday] Fetched historical charts for {} symbols, total points parsed: {}",
-                        symbols.size(), totalParsed);
+        // ── STEP 3 & 4: Fetch 1D OHLC candles in parallel with live price map ─
+        // Exclude MF ISINs and non-quoted fixed-income/cash/NPS tickers from 1D OHLC chart lookup
+        List<String> symbols = symbolQty.keySet().stream()
+                .filter(s -> s != null && !s.isBlank())
+                .filter(s -> !s.toUpperCase(java.util.Locale.ROOT).startsWith("INF"))
+                .filter(s -> !com.portfolio.model.resolver.TradingSymbolResolver.looksLikeIsin(s))
+                .toList();
+        // Reuse live prices already stamped on enriched holdings; fetch only missing
+        // symbols in parallel with charts.
+        Map<String, Double> holdingsPrices = new HashMap<>();
+        if (liveHoldings != null && liveHoldings.getEquityHoldings() != null) {
+            for (EquityHoldings h : liveHoldings.getEquityHoldings()) {
+                if (h.getSymbol() != null && h.getCurrentPrice() != null && h.getCurrentPrice() > 0) {
+                    holdingsPrices.putIfAbsent(h.getSymbol(), h.getCurrentPrice());
+                }
             }
-        } catch (Exception e) {
-            log.error("[Intraday] Failed to fetch historical charts: {}", e.getMessage());
         }
+        List<String> missingPriceSymbols = symbols.stream()
+                .filter(s -> !holdingsPrices.containsKey(s))
+                .toList();
+
+        LocalDate sessionDate = resolveSessionDate(today, nowIST, marketOpen);
+        log.debug("[Intraday] Session date={} marketOpen={} symbols={} missingPrices={}",
+                sessionDate, marketOpen, symbols.size(), missingPriceSymbols.size());
+
+        java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalChartsResponse> chartsFut = java.util.concurrent.CompletableFuture
+                .supplyAsync(() -> {
+                    try {
+                        return marketDataService.getHistoricalCharts(symbols, "1D");
+                    } catch (Exception e) {
+                        log.warn("[Intraday] Failed to fetch historical charts: {}", e.getMessage());
+                        return null;
+                    }
+                });
+        java.util.concurrent.CompletableFuture<Map<String, Double>> missingPricesFut = missingPriceSymbols.isEmpty()
+                ? java.util.concurrent.CompletableFuture.completedFuture(Map.of())
+                : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try {
+                        Map<String, Double> fetched = marketDataService.getCurrentPrices(missingPriceSymbols);
+                        return fetched != null ? fetched : Map.of();
+                    } catch (Exception e) {
+                        log.warn("[Intraday] Failed to fetch missing live prices: {}", e.getMessage());
+                        return Map.of();
+                    }
+                });
+
+        com.portfolio.marketdata.model.HistoricalChartsResponse chartResponse = null;
+        try {
+            java.util.concurrent.CompletableFuture.allOf(chartsFut, missingPricesFut)
+                    .get(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            log.warn("[Intraday] Parallel charts/prices await hit timeout: {}", e.getMessage());
+        }
+        chartResponse = chartsFut.getNow(null);
 
         // ── STEP 4: Build time-series: candle time → {symbol → closePrice} ───
         // Keys must match symbolQty (holdings symbols); API/Mongo may return NSE_EQ:X.
         TreeMap<LocalTime, Map<String, Double>> priceSeries = new TreeMap<>();
         if (chartResponse != null && chartResponse.getData() != null) {
-            for (Map.Entry<String, com.portfolio.marketdata.model.HistoricalData> entry : chartResponse.getData().entrySet()) {
+            for (Map.Entry<String, com.portfolio.marketdata.model.HistoricalData> entry : chartResponse.getData()
+                    .entrySet()) {
                 String chartSym = entry.getKey();
                 String qtySym = resolveQtySymbol(chartSym, symbolQty);
                 if (qtySym == null) {
@@ -208,14 +285,17 @@ public class PortfolioIntradayService {
                 }
 
                 // --- TIMEZONE AUTO-DETECTION HEURISTIC ---
-                // We handle both IST (local) and UTC (cloud) responses without touching am-market.
+                // We handle both IST (local) and UTC (cloud) responses without touching
+                // am-market.
                 // The Indian market opens at 09:15 IST (which is 03:45 UTC).
-                // By checking the first candle's hour, we can detect the timezone of the payload.
+                // By checking the first candle's hour, we can detect the timezone of the
+                // payload.
                 boolean isUtcPayload = false;
                 com.am.common.investment.model.historical.OHLCVTPoint firstPt = hd.getDataPoints().get(0);
                 if (firstPt != null && firstPt.getTime() != null) {
                     int firstHour = firstPt.getTime().toLocalTime().getHour();
-                    // If the first candle starts before 9 AM (e.g. 3 AM or 4 AM), it is definitely UTC-shifted.
+                    // If the first candle starts before 9 AM (e.g. 3 AM or 4 AM), it is definitely
+                    // UTC-shifted.
                     if (firstHour < 9) {
                         isUtcPayload = true;
                     }
@@ -226,7 +306,7 @@ public class PortfolioIntradayService {
                         continue;
                     }
                     LocalTime t = pt.getTime().toLocalTime().withSecond(0).withNano(0);
-                    
+
                     if (isUtcPayload) {
                         t = t.plusHours(5).plusMinutes(30);
                     }
@@ -240,28 +320,26 @@ public class PortfolioIntradayService {
         }
 
         if (priceSeries.isEmpty()) {
-            log.warn("[Intraday] No 1D candles after charts fetch — using flat LTP fallback (last resort) user={} portfolioId={} symbols={}",
+            log.warn(
+                    "[Intraday] No 1D candles after charts fetch — using flat LTP fallback (last resort) user={} portfolioId={} symbols={}",
                     userId, portfolioId, symbols.size());
         } else {
             log.info("[Intraday] Built price series slots={} uniqueTimes covering symbols with candles",
                     priceSeries.size());
         }
 
-        // Fetch current live prices of equities
-        Map<String, Double> livePrices = new HashMap<>();
+        // Combine holdings-stamped live prices + parallel missing prices
+        Map<String, Double> livePrices = new HashMap<>(holdingsPrices);
+        Map<String, Double> extraPrices = missingPricesFut.getNow(Map.of());
+        if (extraPrices != null) {
+            livePrices.putAll(extraPrices);
+        }
         double liveEquityWealth = 0.0;
-        try {
-            livePrices = marketDataService.getCurrentPrices(symbols);
-            if (livePrices != null) {
-                for (Map.Entry<String, Double> sq : symbolQty.entrySet()) {
-                    Double price = livePrices.get(sq.getKey());
-                    if (price != null) {
-                        liveEquityWealth += price * sq.getValue();
-                    }
-                }
+        for (Map.Entry<String, Double> sq : symbolQty.entrySet()) {
+            Double price = livePrices.get(sq.getKey());
+            if (price != null) {
+                liveEquityWealth += price * sq.getValue();
             }
-        } catch (Exception e) {
-            log.error("[Intraday] Failed to fetch live prices or compute live equity wealth", e);
         }
 
         // ── STEP 4.5: Dense 09:15→end grid (fixes afternoon-only / holiday gaps) ──
@@ -320,7 +398,8 @@ public class PortfolioIntradayService {
                     totalWealth,
                     baselineWealth,
                     isLive,
-                    portfolioEntries(qtyByPortfolio, nameByPortfolio, liveValueByPortfolio, todayGlByPortfolio, lastKnown)));
+                    portfolioEntries(qtyByPortfolio, nameByPortfolio, liveValueByPortfolio, todayGlByPortfolio,
+                            lastKnown)));
             t = t.plusMinutes(5);
         }
 
@@ -334,18 +413,18 @@ public class PortfolioIntradayService {
                         totalWealth,
                         baselineWealth,
                         true,
-                        portfolioEntries(qtyByPortfolio, nameByPortfolio, liveValueByPortfolio, todayGlByPortfolio, lastKnown)));
+                        portfolioEntries(qtyByPortfolio, nameByPortfolio, liveValueByPortfolio, todayGlByPortfolio,
+                                lastKnown)));
             }
         }
 
         result = guardAbsurdSessionCliff(result);
 
-        // Cache only series with real movement — do not pin a flat "one drop" day for 30m.
-        if (intradayRedisService != null && !isDegenerateIntradaySeries(result)) {
-            intradayRedisService.cacheIntradayData(userId, cachePortfolioId, result, marketOpen);
-        } else if (intradayRedisService != null) {
-            log.warn("[Intraday] Skipping Redis cache for degenerate series (unique wealth values ≤ 1) user={} portfolioId={} points={}",
-                    userId, cachePortfolioId, result.size());
+        // Cache even flat/sparse series (with 1-min open TTL or off-hours TTL) so
+        // degenerate books do not recompute 20s per click.
+        if (intradayRedisService != null && !result.isEmpty()) {
+            boolean openTtl = marketOpen || isDegenerateIntradaySeries(result);
+            intradayRedisService.cacheIntradayData(userId, cachePortfolioId, result, openTtl);
         }
 
         return result;
@@ -353,7 +432,8 @@ public class PortfolioIntradayService {
 
     /**
      * If session return exceeds ±25% (bogus open baseline / missing early candles),
-     * re-anchor open to the first wealth tick within 25% of close so Overall does not cliff to −76%.
+     * re-anchor open to the first wealth tick within 25% of close so Overall does
+     * not cliff to −76%.
      */
     static List<IntradayDataPoint> guardAbsurdSessionCliff(List<IntradayDataPoint> points) {
         if (points == null || points.size() < 2) {
@@ -411,14 +491,16 @@ public class PortfolioIntradayService {
 
     /**
      * Pre-fill {@code lastKnown} with live LTPs mapped onto holdings keys.
-     * Candle closes overwrite these later; symbols never present in candles keep LTP
+     * Candle closes overwrite these later; symbols never present in candles keep
+     * LTP
      * instead of contributing {@code 0} once the series is non-empty.
      */
     static void seedLastKnownFromLivePrices(
             Map<String, Double> lastKnown,
             Map<String, Double> livePrices,
             Map<String, Double> symbolQty) {
-        if (lastKnown == null || livePrices == null || livePrices.isEmpty() || symbolQty == null || symbolQty.isEmpty()) {
+        if (lastKnown == null || livePrices == null || livePrices.isEmpty() || symbolQty == null
+                || symbolQty.isEmpty()) {
             return;
         }
         for (Map.Entry<String, Double> e : livePrices.entrySet()) {
@@ -438,7 +520,8 @@ public class PortfolioIntradayService {
             Double p = livePrices.get(qtySym);
             if (p == null) {
                 for (Map.Entry<String, Double> e : livePrices.entrySet()) {
-                    if (e.getKey() != null && e.getKey().equalsIgnoreCase(qtySym) && e.getValue() != null && e.getValue() > 0) {
+                    if (e.getKey() != null && e.getKey().equalsIgnoreCase(qtySym) && e.getValue() != null
+                            && e.getValue() > 0) {
                         p = e.getValue();
                         break;
                     }
@@ -450,7 +533,10 @@ public class PortfolioIntradayService {
         }
     }
 
-    /** Map chart/API symbol key onto a holdings symbolQty key (exact, strip NSE_EQ:/BSE_EQ:). */
+    /**
+     * Map chart/API symbol key onto a holdings symbolQty key (exact, strip
+     * NSE_EQ:/BSE_EQ:).
+     */
     static String resolveQtySymbol(String chartSym, Map<String, Double> symbolQty) {
         if (chartSym == null || symbolQty == null || symbolQty.isEmpty()) {
             return null;
@@ -496,7 +582,8 @@ public class PortfolioIntradayService {
     }
 
     /**
-     * Cash session date for the 1D chart: today while the market is open/post-open on a
+     * Cash session date for the 1D chart: today while the market is open/post-open
+     * on a
      * weekday; otherwise last weekday (weekend / pre-open / holiday walk-back).
      */
     static LocalDate resolveSessionDate(LocalDate today, LocalTime nowIst, boolean marketOpen) {
@@ -655,7 +742,8 @@ public class PortfolioIntradayService {
     }
 
     /**
-     * Sum qty × (LTP − hist priorClose) when holdings lack todayGainLoss after hours.
+     * Sum qty × (LTP − hist priorClose) when holdings lack todayGainLoss after
+     * hours.
      * Never uses investment cost as the day baseline.
      */
     private Double estimateSessionDayGainFromHist(List<EquityHoldings> holdings) {

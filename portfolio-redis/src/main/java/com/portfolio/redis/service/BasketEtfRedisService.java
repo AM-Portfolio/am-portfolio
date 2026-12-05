@@ -15,7 +15,8 @@ import com.portfolio.model.basket.cache.CachedEtfData;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * L2 Redis cache for fully enriched ETF holdings. Fail-open: never throws to callers.
+ * L2 Redis cache for fully enriched ETF holdings. Fail-open: never throws to
+ * callers.
  */
 @Service
 @Slf4j
@@ -24,7 +25,7 @@ public class BasketEtfRedisService {
     @Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 
-    @Value("${spring.data.redis.basket-etf.key-prefix:basket:etf:enriched:}")
+    @Value("${spring.data.redis.basket-etf.key-prefix:${REDIS_KEY_PREFIX:portfolio:}basket:etf:enriched:v6:}")
     private String keyPrefix;
 
     @Value("${spring.data.redis.basket-etf.ttl:86400}")

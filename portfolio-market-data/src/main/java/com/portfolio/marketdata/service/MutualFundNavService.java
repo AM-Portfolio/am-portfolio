@@ -47,6 +47,7 @@ public class MutualFundNavService {
     private static final ParameterizedTypeReference<Map<String, Object>> MAP_TYPE =
             new ParameterizedTypeReference<>() {};
     private static final long BATCH_CACHE_TTL_MS = TimeUnit.MINUTES.toMillis(10);
+    private static final long CATALOG_FAILURE_COOLDOWN_MS = TimeUnit.MINUTES.toMillis(2);
     private static final long AMFI_FALLBACK_MIN_INTERVAL_MS = TimeUnit.MINUTES.toMillis(2);
 
     private final RestTemplate amfiRestTemplate;
@@ -57,6 +58,7 @@ public class MutualFundNavService {
     private volatile LocalDate latestFeedDate;
     private volatile long latestLoadedAt;
     private volatile long batchLoadedAt;
+    private volatile long catalogFailureAt;
     private volatile boolean previousSnapshotLoaded;
     private final Map<LocalDate, Map<String, Double>> historyByDate = new ConcurrentHashMap<>();
     private final AtomicBoolean historyRefreshRunning = new AtomicBoolean();
@@ -140,9 +142,11 @@ public class MutualFundNavService {
             needFetch.addAll(keys);
         }
 
-        if (catalogEnabled() && !needFetch.isEmpty()) {
+        if (catalogEnabled() && !needFetch.isEmpty()
+                && (System.currentTimeMillis() - catalogFailureAt >= CATALOG_FAILURE_COOLDOWN_MS)) {
             Map<String, MutualFundNavMark> batch = fetchBatch(needFetch);
             if (!batch.isEmpty()) {
+                catalogFailureAt = 0L;
                 markByIsin.putAll(batch);
                 batchLoadedAt = System.currentTimeMillis();
                 for (Map.Entry<String, MutualFundNavMark> e : batch.entrySet()) {
@@ -261,6 +265,7 @@ public class MutualFundNavService {
                     uri, HttpMethod.POST, new HttpEntity<>(body, headers), MAP_TYPE);
             return parseBatchResponse(response.getBody());
         } catch (Exception e) {
+            catalogFailureAt = System.currentTimeMillis();
             log.warn("MF catalog nav batch failed count={} err={}", list.size(), e.getMessage());
             return Map.of();
         }

@@ -34,13 +34,15 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 
 /**
- * Facade service for portfolio analytics that delegates to the appropriate providers
- * This service follows the same pattern as IndexAnalyticsFacade but for portfolio-specific analytics
+ * Facade service for portfolio analytics that delegates to the appropriate
+ * providers
+ * This service follows the same pattern as IndexAnalyticsFacade but for
+ * portfolio-specific analytics
  */
 @Service
 @Slf4j
 public class PortfolioAnalyticsFacade {
-    
+
     private final AnalyticsFactory analyticsFactory;
     private final Executor taskExecutor;
     private final PortfolioService portfolioService;
@@ -48,6 +50,11 @@ public class PortfolioAnalyticsFacade {
     private final SessionQuoteService sessionQuoteService;
     private final com.portfolio.analytics.service.utils.SecurityDetailsService securityDetailsService;
     private final Map<String, CachedResponse> fastCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<AdvancedAnalyticsResponse>> advancedInFlight = new ConcurrentHashMap<>();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @Nullable
+    private com.portfolio.redis.service.PortfolioAdvancedRedisService advancedRedisService;
 
     private static class CachedResponse {
         final AdvancedAnalyticsResponse response;
@@ -59,16 +66,16 @@ public class PortfolioAnalyticsFacade {
         }
 
         boolean isExpired() {
-            return System.currentTimeMillis() - createdAt > 60_000; // 60s TTL for L1 Cache
+            return System.currentTimeMillis() - createdAt > 120_000; // 120s L1 Cache
         }
     }
 
-    public PortfolioAnalyticsFacade(AnalyticsFactory analyticsFactory, 
-                                    @Qualifier("taskExecutor") Executor taskExecutor,
-                                    PortfolioService portfolioService,
-                                    MarketDataService marketDataService,
-                                    @Nullable SessionQuoteService sessionQuoteService,
-                                    com.portfolio.analytics.service.utils.SecurityDetailsService securityDetailsService) {
+    public PortfolioAnalyticsFacade(AnalyticsFactory analyticsFactory,
+            @Qualifier("taskExecutor") Executor taskExecutor,
+            PortfolioService portfolioService,
+            MarketDataService marketDataService,
+            @Nullable SessionQuoteService sessionQuoteService,
+            com.portfolio.analytics.service.utils.SecurityDetailsService securityDetailsService) {
         this.analyticsFactory = analyticsFactory;
         this.taskExecutor = taskExecutor;
         this.portfolioService = portfolioService;
@@ -76,9 +83,10 @@ public class PortfolioAnalyticsFacade {
         this.sessionQuoteService = sessionQuoteService;
         this.securityDetailsService = securityDetailsService;
     }
-    
+
     /**
      * Generate sector heatmap for a portfolio
+     * 
      * @param request The request containing the portfolio ID
      * @return Heatmap containing sector performances
      */
@@ -86,19 +94,22 @@ public class PortfolioAnalyticsFacade {
         log.info("Generating sector heatmap for portfolio: {}", request.getCoreIdentifiers().getPortfolioId());
         return analyticsFactory.generatePortfolioAnalytics(AnalyticsType.SECTOR_HEATMAP, request);
     }
-    
+
     /**
      * Get top gainers and losers for a portfolio
+     * 
      * @param request The request
      * @return GainerLoser object containing top performers and underperformers
      */
     public GainerLoser getTopGainersLosers(AdvancedAnalyticsRequest request) {
-        log.info("Getting top {} gainers and losers for portfolio: {}", request.getFeatureConfiguration().getMoversLimit(), request.getCoreIdentifiers().getPortfolioId());
+        log.info("Getting top {} gainers and losers for portfolio: {}",
+                request.getFeatureConfiguration().getMoversLimit(), request.getCoreIdentifiers().getPortfolioId());
         return analyticsFactory.generatePortfolioAnalytics(AnalyticsType.TOP_MOVERS, request);
     }
-    
+
     /**
      * Calculate sector and industry allocation percentages for a portfolio`
+     * 
      * @param request The request
      * @return SectorAllocation containing sector and industry weights
      */
@@ -106,9 +117,10 @@ public class PortfolioAnalyticsFacade {
         log.info("Calculating sector allocations for portfolio: {}", request.getCoreIdentifiers().getPortfolioId());
         return analyticsFactory.generatePortfolioAnalytics(AnalyticsType.SECTOR_ALLOCATION, request);
     }
-    
+
     /**
      * Calculate market capitalization allocation for a portfolio
+     * 
      * @param request The request
      * @return MarketCapAllocation containing breakdown by market cap segments
      */
@@ -116,24 +128,45 @@ public class PortfolioAnalyticsFacade {
         log.info("Calculating market cap allocations for portfolio: {}", request.getCoreIdentifiers().getPortfolioId());
         return analyticsFactory.generatePortfolioAnalytics(AnalyticsType.MARKET_CAP_ALLOCATION, request);
     }
-    
+
     /**
-     * Calculate advanced analytics combining multiple data points based on request parameters
+     * Calculate advanced analytics combining multiple data points based on request
+     * parameters
+     * 
      * @param request The advanced analytics request containing parameters and flags
      * @return AdvancedAnalyticsResponse with requested analytics components
      */
-    public AdvancedAnalyticsResponse calculateAdvancedAnalytics(AdvancedAnalyticsRequest request) {
-        log.info("Calculating advanced analytics for portfolio: {} from {} to {}", 
-                request.getCoreIdentifiers().getPortfolioId(), request.getFromDate(), request.getToDate());
-        
-        // Generate a cache key based on the request parameters (include TF enum + assetScope)
+    /**
+     * Cache-only lookup (L1 -> Redis) used by callers to skip heavy portfolio merges on hits.
+     */
+    public java.util.Optional<AdvancedAnalyticsResponse> getCachedAdvancedAnalytics(AdvancedAnalyticsRequest request) {
+        if (request == null || request.getCoreIdentifiers() == null || request.getFeatureToggles() == null) {
+            return java.util.Optional.empty();
+        }
         String tfCode = request.getTimeFrame() != null ? request.getTimeFrame().getValue() : "live";
         String assetScope = request.getAssetScope() == null || request.getAssetScope().isBlank()
                 ? "ALL"
                 : request.getAssetScope().trim().toUpperCase(java.util.Locale.ROOT);
+        String cacheKey = buildAdvancedCacheKey(request, tfCode, assetScope);
+        CachedResponse cached = fastCache.get(cacheKey);
+        if (cached != null && !cached.isExpired()) {
+            return java.util.Optional.of(cached.response);
+        }
+        if (advancedRedisService != null) {
+            var l2Hit = advancedRedisService.get(cacheKey);
+            if (l2Hit.isPresent()) {
+                AdvancedAnalyticsResponse resp = l2Hit.get();
+                fastCache.put(cacheKey, new CachedResponse(resp));
+                return java.util.Optional.of(resp);
+            }
+        }
+        return java.util.Optional.empty();
+    }
+
+    private static String buildAdvancedCacheKey(AdvancedAnalyticsRequest request, String tfCode, String assetScope) {
         String owner = request.getCacheOwnerUserId() != null ? request.getCacheOwnerUserId() : "";
         String persona = request.getCachePersona() != null ? request.getCachePersona() : "";
-        String cacheKey = String.format("%s|%s|%s|%s|%s|%s|H:%b|M:%b|S:%b|C:%b|AS:%s",
+        return String.format("%s|%s|%s|%s|%s|%s|H:%b|M:%b|S:%b|C:%b|AS:%s",
                 owner,
                 persona,
                 request.getCoreIdentifiers().getPortfolioId(),
@@ -145,12 +178,63 @@ public class PortfolioAnalyticsFacade {
                 request.getFeatureToggles().isIncludeSectorAllocation(),
                 request.getFeatureToggles().isIncludeMarketCapAllocation(),
                 assetScope);
-        
+    }
+
+    public AdvancedAnalyticsResponse calculateAdvancedAnalytics(AdvancedAnalyticsRequest request) {
+        log.info("Calculating advanced analytics for portfolio: {} from {} to {}",
+                request.getCoreIdentifiers().getPortfolioId(), request.getFromDate(), request.getToDate());
+
+        // Generate a cache key based on the request parameters (include TF enum +
+        // assetScope)
+        String tfCode = request.getTimeFrame() != null ? request.getTimeFrame().getValue() : "live";
+        String assetScope = request.getAssetScope() == null || request.getAssetScope().isBlank()
+                ? "ALL"
+                : request.getAssetScope().trim().toUpperCase(java.util.Locale.ROOT);
+        String cacheKey = buildAdvancedCacheKey(request, tfCode, assetScope);
+
         CachedResponse cached = fastCache.get(cacheKey);
         if (cached != null && !cached.isExpired()) {
-            log.info("[Optimization] Serving AdvancedAnalytics from fast in-memory cache for key: {}", cacheKey);
+            log.debug("[Optimization] Serving AdvancedAnalytics from L1 cache key={}", cacheKey);
             return cached.response;
         }
+
+        CompletableFuture<AdvancedAnalyticsResponse> created = new CompletableFuture<>();
+        CompletableFuture<AdvancedAnalyticsResponse> existing = advancedInFlight.putIfAbsent(cacheKey, created);
+        if (existing != null) {
+            try {
+                return existing.join();
+            } catch (Exception ignored) {
+                // fall through
+            }
+        }
+        try {
+            CachedResponse cachedInside = fastCache.get(cacheKey);
+            if (cachedInside != null && !cachedInside.isExpired()) {
+                created.complete(cachedInside.response);
+                return cachedInside.response;
+            }
+            if (advancedRedisService != null) {
+                var l2Hit = advancedRedisService.get(cacheKey);
+                if (l2Hit.isPresent()) {
+                    AdvancedAnalyticsResponse resp = l2Hit.get();
+                    fastCache.put(cacheKey, new CachedResponse(resp));
+                    created.complete(resp);
+                    return resp;
+                }
+            }
+            AdvancedAnalyticsResponse built = computeAdvancedAnalyticsUncached(request, cacheKey, tfCode, assetScope);
+            created.complete(built);
+            return built;
+        } catch (RuntimeException ex) {
+            created.completeExceptionally(ex);
+            throw ex;
+        } finally {
+            advancedInFlight.remove(cacheKey, created);
+        }
+    }
+
+    private AdvancedAnalyticsResponse computeAdvancedAnalyticsUncached(
+            AdvancedAnalyticsRequest request, String cacheKey, String tfCode, String assetScope) {
 
         // Start building the response
         AdvancedAnalyticsResponse.AdvancedAnalyticsResponseBuilder responseBuilder = AdvancedAnalyticsResponse.builder()
@@ -158,12 +242,13 @@ public class PortfolioAnalyticsFacade {
                 .startDate(request.getFromDate())
                 .endDate(request.getToDate())
                 .timestamp(java.time.Instant.now());
-        
+
         // Add comparison index if provided
-        if (request.getCoreIdentifiers().getComparisonIndexSymbol() != null && !request.getCoreIdentifiers().getComparisonIndexSymbol().isEmpty()) {
+        if (request.getCoreIdentifiers().getComparisonIndexSymbol() != null
+                && !request.getCoreIdentifiers().getComparisonIndexSymbol().isEmpty()) {
             responseBuilder.comparisonIndexSymbol(request.getCoreIdentifiers().getComparisonIndexSymbol());
         }
-        
+
         // --- PREFETCH MARKET DATA ONCE ---
         try {
             PortfolioModelV1 portfolio = request.getPrefetchedPortfolio();
@@ -179,9 +264,11 @@ public class PortfolioAnalyticsFacade {
                 }
             }
             if (portfolio != null) {
-                // Scope filter before prefetch so MUTUAL_FUND does not pull equity MD/security fan-out.
+                // Scope filter before prefetch so MUTUAL_FUND does not pull equity MD/security
+                // fan-out.
                 portfolio = PortfolioHeatmapProvider.filterPortfolioByAssetScope(portfolio, request.getAssetScope());
-                // Request-scoped: rewrite poisoned scheme tickers (RECLTD) to ISIN before MD join.
+                // Request-scoped: rewrite poisoned scheme tickers (RECLTD) to ISIN before MD
+                // join.
                 PortfolioHeatmapProvider.applyIsinBookKeys(portfolio);
                 request.setPrefetchedPortfolio(portfolio);
                 if (portfolio.getEquityModels() != null && !portfolio.getEquityModels().isEmpty()) {
@@ -200,14 +287,14 @@ public class PortfolioAnalyticsFacade {
 
                     // Movers-only / MF-category: skip security-details (unused).
                     // Heatmap-only MUST prefetch security — otherwise Equity tiles stay Unknown.
-                    // Start security in parallel with MD so cold load is max(MD, security), not sum.
+                    // Start security in parallel with MD so cold load is max(MD, security), not
+                    // sum.
                     boolean moversOnly = request.getFeatureToggles().isIncludeMovers()
                             && !request.getFeatureToggles().isIncludeHeatmap()
                             && !request.getFeatureToggles().isIncludeSectorAllocation()
                             && !request.getFeatureToggles().isIncludeMarketCapAllocation();
                     boolean skipSecurityDetails = moversOnly || mfScope;
-                    CompletableFuture<Map<String, com.am.common.amcommondata.model.security.SecurityModel>> securityFuture =
-                            null;
+                    CompletableFuture<Map<String, com.am.common.amcommondata.model.security.SecurityModel>> securityFuture = null;
                     if (!symbols.isEmpty() && !skipSecurityDetails) {
                         log.info("[Optimization] Prefetching security details once for {} symbols (parallel with MD)",
                                 symbols.size());
@@ -221,9 +308,20 @@ public class PortfolioAnalyticsFacade {
                         log.info("[Optimization] Prefetching market data once for {} symbols", symbols.size());
                         boolean needsHist = request.getTimeFrameRequest() != null
                                 && (request.getFeatureToggles().isIncludeHeatmap()
-                                    || request.getFeatureToggles().isIncludeSectorAllocation()
-                                    || request.getFeatureToggles().isIncludeMarketCapAllocation());
-                        // Shared session quotes for heatmap + movers + summary day% (NORMAL open / SESSION_CLOSE closed).
+                                        || request.getFeatureToggles().isIncludeSectorAllocation()
+                                        || request.getFeatureToggles().isIncludeMarketCapAllocation());
+                        // Run period hist in parallel with session quotes when not same-day live window.
+                        var tfr = request.getTimeFrameRequest();
+                        boolean fetchPeriodSeparately = needsHist
+                                && !com.portfolio.marketdata.util.HistoricalDataRequestFactory.isSameDayLiveWindow(tfr);
+                        CompletableFuture<Map<String, MarketData>> periodFuture = null;
+                        if (fetchPeriodSeparately) {
+                            var histReq = com.portfolio.marketdata.util.HistoricalDataRequestFactory
+                                    .forPeriodEndpoints(symbols, tfr);
+                            periodFuture = CompletableFuture.supplyAsync(
+                                    () -> marketDataService.getHistoricalData(histReq),
+                                    taskExecutor);
+                        }
                         Map<String, MarketData> livePrefetch = sessionQuoteService != null
                                 ? sessionQuoteService.getQuotes(symbols)
                                 : marketDataService.getMarketData(
@@ -231,14 +329,11 @@ public class PortfolioAnalyticsFacade {
                         Map<String, MarketData> periodPrefetch = null;
 
                         if (needsHist) {
-                            var tfr = request.getTimeFrameRequest();
-                            if (com.portfolio.marketdata.util.HistoricalDataRequestFactory.isSameDayLiveWindow(tfr)) {
+                            if (!fetchPeriodSeparately) {
                                 log.info("[SmartRoute] Same-day hist window — using live for period prefetch");
                                 periodPrefetch = livePrefetch;
-                            } else {
-                                var histReq = com.portfolio.marketdata.util.HistoricalDataRequestFactory
-                                        .forPeriodEndpoints(symbols, tfr);
-                                periodPrefetch = marketDataService.getHistoricalData(histReq);
+                            } else if (periodFuture != null) {
+                                periodPrefetch = periodFuture.join();
                             }
                         }
 
@@ -247,7 +342,8 @@ public class PortfolioAnalyticsFacade {
                         Map<String, MarketData> normalizedLive = normalizePrefetch(livePrefetch);
 
                         // Never put live into period primary — that makes period % = day %.
-                        // Live stays on prefetchedLiveMarketData for movers / summary / structure paint.
+                        // Live stays on prefetchedLiveMarketData for movers / summary / structure
+                        // paint.
                         if (needsHist && (normalizedPrimary == null || normalizedPrimary.isEmpty())) {
                             log.warn(
                                     "[Optimization] Hist prefetch empty — not using live as period primary "
@@ -258,25 +354,28 @@ public class PortfolioAnalyticsFacade {
                             request.setPrefetchedMarketData(normalizedPrimary);
                         } else {
                             request.setPrefetchAttempted(false);
-                            log.warn("[Optimization] Primary prefetch empty — providers may fan out with corrected requests");
+                            log.warn(
+                                    "[Optimization] Primary prefetch empty — providers may fan out with corrected requests");
                         }
                         if (normalizedLive != null && !normalizedLive.isEmpty()) {
                             request.setPrefetchedLiveMarketData(normalizedLive);
                         }
                     } else if (skipEquityMarketPrefetch) {
-                        log.info("[Optimization] Skipping equity MD prefetch for MF heatmap-only ({} symbols)", symbols.size());
+                        log.info("[Optimization] Skipping equity MD prefetch for MF heatmap-only ({} symbols)",
+                                symbols.size());
                         request.setPrefetchAttempted(true);
                     }
 
                     if (securityFuture != null) {
                         try {
-                            Map<String, com.am.common.amcommondata.model.security.SecurityModel> prefetchedSecurities =
-                                    securityFuture.get(45, java.util.concurrent.TimeUnit.SECONDS);
+                            Map<String, com.am.common.amcommondata.model.security.SecurityModel> prefetchedSecurities = securityFuture
+                                    .get(900, java.util.concurrent.TimeUnit.MILLISECONDS);
                             if (prefetchedSecurities != null && !prefetchedSecurities.isEmpty()) {
                                 request.setPrefetchedSecurityDetails(prefetchedSecurities);
                             }
                         } catch (Exception se) {
-                            log.warn("[Optimization] Parallel security prefetch failed — providers may fan out", se);
+                            log.warn("[Optimization] Parallel security prefetch timed out/failed (fail-open): {}",
+                                    se.getMessage());
                         }
                     }
                 }
@@ -288,7 +387,7 @@ public class PortfolioAnalyticsFacade {
 
         // Build analytics component with requested features
         AnalyticsComponent.AnalyticsComponentBuilder analyticsBuilder = AnalyticsComponent.builder();
-        
+
         CompletableFuture<Heatmap> heatmapFuture = null;
         CompletableFuture<GainerLoser> moversFuture = null;
         CompletableFuture<SectorAllocation> sectorAllocationFuture = null;
@@ -299,75 +398,79 @@ public class PortfolioAnalyticsFacade {
         if (request.getFeatureToggles().isIncludeHeatmap()) {
             heatmapFuture = CompletableFuture.supplyAsync(() -> generateSectorHeatmap(frozenRequest), taskExecutor);
         }
-        
+
         if (request.getFeatureToggles().isIncludeMovers()) {
             moversFuture = CompletableFuture.supplyAsync(() -> getTopGainersLosers(frozenRequest), taskExecutor);
         }
-        
+
         if (request.getFeatureToggles().isIncludeSectorAllocation()) {
-            sectorAllocationFuture = CompletableFuture.supplyAsync(() -> calculateSectorAllocations(frozenRequest), taskExecutor);
+            sectorAllocationFuture = CompletableFuture.supplyAsync(() -> calculateSectorAllocations(frozenRequest),
+                    taskExecutor);
         }
-        
+
         if (request.getFeatureToggles().isIncludeMarketCapAllocation()) {
-            marketCapAllocationFuture = CompletableFuture.supplyAsync(() -> calculateMarketCapAllocations(frozenRequest), taskExecutor);
+            marketCapAllocationFuture = CompletableFuture
+                    .supplyAsync(() -> calculateMarketCapAllocations(frozenRequest), taskExecutor);
         }
-        
+
         // Join futures and populate builder
         java.util.List<CompletableFuture<?>> allFutures = java.util.stream.Stream
-            .of(heatmapFuture, moversFuture, sectorAllocationFuture, marketCapAllocationFuture)
-            .filter(java.util.Objects::nonNull)
-            .collect(java.util.stream.Collectors.toList());
-            
+                .of(heatmapFuture, moversFuture, sectorAllocationFuture, marketCapAllocationFuture)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toList());
+
         try {
             if (!allFutures.isEmpty()) {
                 CompletableFuture.allOf(allFutures.toArray(new CompletableFuture[0]))
-                    .get(60, java.util.concurrent.TimeUnit.SECONDS);
+                        .get(2400, java.util.concurrent.TimeUnit.MILLISECONDS);
             }
         } catch (java.util.concurrent.TimeoutException e) {
-            log.warn("[AdvancedAnalytics] Partial timeout after 60s — returning completed components only");
+            log.warn("[AdvancedAnalytics] Partial timeout after 2.4s — returning completed components only");
         } catch (Exception e) {
             log.error("[AdvancedAnalytics] Error joining futures", e);
         }
-        
+
         if (heatmapFuture != null && heatmapFuture.isDone() && !heatmapFuture.isCompletedExceptionally()) {
             analyticsBuilder.heatmap(heatmapFuture.getNow(null));
         }
-        
-        // Movers get an isolated extra wait so a slow heatmap/allocation does not null them out
+
         if (moversFuture != null) {
             try {
                 if (!moversFuture.isDone()) {
-                    moversFuture.get(12, java.util.concurrent.TimeUnit.SECONDS);
+                    moversFuture.get(400, java.util.concurrent.TimeUnit.MILLISECONDS);
                 }
                 if (moversFuture.isDone() && !moversFuture.isCompletedExceptionally()) {
                     analyticsBuilder.movers(moversFuture.getNow(null));
                 }
             } catch (java.util.concurrent.TimeoutException e) {
-                log.warn("[AdvancedAnalytics] Movers still running after extra wait — leaving null for client fallback");
+                log.warn(
+                        "[AdvancedAnalytics] Movers still running after extra wait — leaving null for client fallback");
             } catch (Exception e) {
                 log.warn("[AdvancedAnalytics] Movers future error: {}", e.getMessage());
             }
         }
-        
-        if (sectorAllocationFuture != null && sectorAllocationFuture.isDone() && !sectorAllocationFuture.isCompletedExceptionally()) {
+
+        if (sectorAllocationFuture != null && sectorAllocationFuture.isDone()
+                && !sectorAllocationFuture.isCompletedExceptionally()) {
             analyticsBuilder.sectorAllocation(sectorAllocationFuture.getNow(null));
         }
-        
-        if (marketCapAllocationFuture != null && marketCapAllocationFuture.isDone() && !marketCapAllocationFuture.isCompletedExceptionally()) {
+
+        if (marketCapAllocationFuture != null && marketCapAllocationFuture.isDone()
+                && !marketCapAllocationFuture.isCompletedExceptionally()) {
             analyticsBuilder.marketCapAllocation(marketCapAllocationFuture.getNow(null));
         }
-        
+
         // Add the analytics component to the response
         responseBuilder.analytics(analyticsBuilder.build());
-        
+
         // Compute lightweight summary if prefetched portfolio is available
         if (request.getPrefetchedPortfolio() != null) {
             try {
                 PortfolioModelV1 portfolio = request.getPrefetchedPortfolio();
                 Map<String, MarketData> mdMap = request.getPrefetchedLiveMarketData() != null
                         && !request.getPrefetchedLiveMarketData().isEmpty()
-                    ? request.getPrefetchedLiveMarketData()
-                    : request.getPrefetchedMarketData();
+                                ? request.getPrefetchedLiveMarketData()
+                                : request.getPrefetchedMarketData();
                 double totalInvested = 0.0;
                 double totalCurrent = 0.0;
                 double todayGainLoss = 0.0;
@@ -379,7 +482,8 @@ public class PortfolioAnalyticsFacade {
 
                 if (portfolio.getEquityModels() != null) {
                     for (EquityModel eq : portfolio.getEquityModels()) {
-                        if (eq == null || eq.getQuantity() == null || eq.getQuantity() <= 0) continue;
+                        if (eq == null || eq.getQuantity() == null || eq.getQuantity() <= 0)
+                            continue;
                         activeCount++;
                         double qty = eq.getQuantity();
                         Double avg = eq.getAvgBuyingPrice();
@@ -441,13 +545,19 @@ public class PortfolioAnalyticsFacade {
 
                         if (costKnown) {
                             double overallGL = val - cost;
-                            if (overallGL > 0) gainers++; else if (overallGL < 0) losers++;
+                            if (overallGL > 0)
+                                gainers++;
+                            else if (overallGL < 0)
+                                losers++;
                         }
 
                         if (prevClose != null && prevClose > 0 && ltp > 0) {
                             double dayGL = (ltp - prevClose) * qty;
                             todayGainLoss += dayGL;
-                            if (dayGL > 0) todayGainers++; else if (dayGL < 0) todayLosers++;
+                            if (dayGL > 0)
+                                todayGainers++;
+                            else if (dayGL < 0)
+                                todayLosers++;
                         }
                     }
                 }
@@ -469,29 +579,33 @@ public class PortfolioAnalyticsFacade {
                 double prevVal = totalCurrent - todayGainLoss;
                 double todayGLPct = prevVal > 0 ? (todayGainLoss / prevVal) * 100.0 : 0.0;
 
-                com.portfolio.model.portfolio.v1.PortfolioSummaryV1 summary = com.portfolio.model.portfolio.v1.PortfolioSummaryV1.builder()
-                    .investmentValue(investmentValue)
-                    .currentValue(BigDecimal.valueOf(totalCurrent).setScale(2, RoundingMode.HALF_UP).doubleValue())
-                    .totalGainLoss(totalGL)
-                    .totalGainLossPercentage(totalGLPct)
-                    .todayGainLoss(BigDecimal.valueOf(todayGainLoss).setScale(2, RoundingMode.HALF_UP).doubleValue())
-                    .todayGainLossPercentage(BigDecimal.valueOf(todayGLPct).setScale(2, RoundingMode.HALF_UP).doubleValue())
-                    .totalAssets(activeCount)
-                    .gainersCount(gainers)
-                    .losersCount(losers)
-                    .todayGainersCount(todayGainers)
-                    .todayLosersCount(todayLosers)
-                    .lastUpdated(java.time.LocalDateTime.now())
-                    .build();
+                com.portfolio.model.portfolio.v1.PortfolioSummaryV1 summary = com.portfolio.model.portfolio.v1.PortfolioSummaryV1
+                        .builder()
+                        .investmentValue(investmentValue)
+                        .currentValue(BigDecimal.valueOf(totalCurrent).setScale(2, RoundingMode.HALF_UP).doubleValue())
+                        .totalGainLoss(totalGL)
+                        .totalGainLossPercentage(totalGLPct)
+                        .todayGainLoss(
+                                BigDecimal.valueOf(todayGainLoss).setScale(2, RoundingMode.HALF_UP).doubleValue())
+                        .todayGainLossPercentage(
+                                BigDecimal.valueOf(todayGLPct).setScale(2, RoundingMode.HALF_UP).doubleValue())
+                        .totalAssets(activeCount)
+                        .gainersCount(gainers)
+                        .losersCount(losers)
+                        .todayGainersCount(todayGainers)
+                        .todayLosersCount(todayLosers)
+                        .lastUpdated(java.time.LocalDateTime.now())
+                        .build();
 
                 responseBuilder.summary(summary);
             } catch (Exception e) {
                 log.warn("Failed to compute in-memory summary in facade", e);
             }
         }
-        
+
         AdvancedAnalyticsResponse finalResponse = responseBuilder.build();
-        // Never L1-cache empty heatmap/movers — CB/timeouts/collapsed day% must not poison 60s.
+        // Never L1-cache empty heatmap/movers — CB/timeouts/collapsed day% must not
+        // poison 60s.
         boolean emptyHeatmap = finalResponse.getAnalytics() == null
                 || finalResponse.getAnalytics().getHeatmap() == null
                 || finalResponse.getAnalytics().getHeatmap().getSectors() == null
@@ -511,6 +625,9 @@ public class PortfolioAnalyticsFacade {
                 || (moversRequested && emptyMovers);
         if (!skipL1) {
             fastCache.put(cacheKey, new CachedResponse(finalResponse));
+            if (advancedRedisService != null) {
+                advancedRedisService.putAsync(cacheKey, finalResponse);
+            }
         } else {
             log.warn("[Optimization] Skipping L1 cache (emptyHeatmap={} emptyMovers={} key={})",
                     emptyHeatmap, emptyMovers, cacheKey);

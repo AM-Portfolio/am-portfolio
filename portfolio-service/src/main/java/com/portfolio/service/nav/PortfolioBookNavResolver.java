@@ -38,6 +38,56 @@ public class PortfolioBookNavResolver {
     @Value("${portfolio.summary.cash-hours-ttl-seconds:90}")
     private int summaryCashHoursTtlSeconds;
 
+    public java.util.Map<String, Double> resolveAll(java.util.List<PortfolioModelV1> portfolios) {
+        java.util.Map<String, Double> out = new java.util.HashMap<>();
+        if (portfolios == null || portfolios.isEmpty()) {
+            return out;
+        }
+        java.util.Map<String, PortfolioSummaryV1> stickyByBook = new java.util.HashMap<>();
+        PortfolioSummaryRedisService redis = portfolioSummaryRedis.getIfAvailable();
+        if (redis != null) {
+            String owner = portfolios.stream()
+                    .filter(p -> p != null && p.getOwner() != null && !p.getOwner().isBlank())
+                    .map(PortfolioModelV1::getOwner)
+                    .findFirst()
+                    .orElse(null);
+            java.util.List<String> ids = portfolios.stream()
+                    .filter(p -> p != null && p.getId() != null)
+                    .map(p -> p.getId().toString())
+                    .distinct()
+                    .toList();
+            if (owner != null && !ids.isEmpty()) {
+                stickyByBook.putAll(redis.getLatestSummariesBatch(owner, TimeInterval.OVERALL, ids));
+                java.util.List<String> missing = ids.stream()
+                        .filter(id -> !stickyByBook.containsKey(id))
+                        .toList();
+                if (!missing.isEmpty()) {
+                    stickyByBook.putAll(redis.getLatestSummariesBatch(owner, TimeInterval.ONE_DAY, missing));
+                }
+            }
+        }
+        boolean cashOpen = !stickyByBook.isEmpty() && isCashOpen();
+        for (PortfolioModelV1 p : portfolios) {
+            if (p == null || p.getId() == null) {
+                continue;
+            }
+            String bookId = p.getId().toString();
+            PortfolioSummaryV1 s = stickyByBook.get(bookId);
+            if (s != null && s.getCurrentValue() != null && s.getCurrentValue() > 0
+                    && (!cashOpen || isLiveSummaryFresh(s))) {
+                out.put(bookId, s.getCurrentValue());
+                continue;
+            }
+            double lines = sumCurrent(p);
+            if (lines > 0) {
+                out.put(bookId, lines);
+            } else {
+                out.put(bookId, p.getTotalValue() != null ? p.getTotalValue() : 0.0);
+            }
+        }
+        return out;
+    }
+
     public double resolve(PortfolioModelV1 portfolio) {
         Double sticky = stickySummaryNav(portfolio);
         if (sticky != null && sticky > 0) {
@@ -101,10 +151,10 @@ public class PortfolioBookNavResolver {
         if (summary == null || summary.getLastUpdated() == null) {
             return false;
         }
-        if (summary.getPriceFreshness() == null || !"LIVE".equalsIgnoreCase(summary.getPriceFreshness())) {
+        if (summary.getCurrentValue() == null || summary.getCurrentValue() <= 0) {
             return false;
         }
-        int ttl = summaryCashHoursTtlSeconds > 0 ? summaryCashHoursTtlSeconds : 90;
+        int ttl = Math.max(summaryCashHoursTtlSeconds, 300);
         long age = ageSeconds(summary.getLastUpdated());
         return age >= 0 && age <= ttl;
     }
@@ -134,12 +184,12 @@ public class PortfolioBookNavResolver {
             return Stream.empty();
         }
         return Stream.of(
-                        p.getEquityModels(),
-                        p.getMutualFunds(),
-                        p.getBonds(),
-                        p.getCommodities(),
-                        p.getCash(),
-                        p.getNpsModels())
+                p.getEquityModels(),
+                p.getMutualFunds(),
+                p.getBonds(),
+                p.getCommodities(),
+                p.getCash(),
+                p.getNpsModels())
                 .filter(list -> list != null)
                 .flatMap(list -> list.stream().map(asset -> (AssetModel) asset))
                 .filter(Objects::nonNull);

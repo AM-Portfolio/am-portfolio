@@ -22,19 +22,38 @@ import com.portfolio.redis.session.CashSessionClock;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Keeps All + per-book summary Redis keys LIVE for UI defaults ({@code all} and {@code 1D}).
+ * Keeps All + per-book summary Redis keys LIVE for UI defaults ({@code all} and
+ * {@code 1D}).
  */
 @Service
 @Slf4j
 public class PortfolioSummaryWarmService {
 
-    private static final String ACTIVE_ZSET = "portfolio:summary:active-users";
-    private static final String LOCK_PREFIX = "portfolio:summary:warm-lock:";
+    private static final String ACTIVE_ZSET_SUFFIX = "warm:active-users";
+    private static final String LOCK_SUFFIX = "warm:lock:";
     private static final Duration ACTIVE_TTL = Duration.ofHours(2);
     private static final Duration LOCK_TTL = Duration.ofSeconds(120);
+    private static final long MARK_ACTIVE_DEBOUNCE_MS = 60_000L;
     private static final ThreadLocal<Boolean> IN_WARM = ThreadLocal.withInitial(() -> false);
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> lastMarkedActiveMs = new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** True while this thread is inside a warm fan-out (avoids recursive sibling warm). */
+    @Value("${REDIS_KEY_PREFIX:portfolio:}")
+    private String redisKeyPrefix = "portfolio:";
+
+    private String activeZSetKey() {
+        String p = (redisKeyPrefix == null || redisKeyPrefix.isBlank()) ? "portfolio:" : redisKeyPrefix;
+        return p + ACTIVE_ZSET_SUFFIX;
+    }
+
+    private String lockKey(String userId) {
+        String p = (redisKeyPrefix == null || redisKeyPrefix.isBlank()) ? "portfolio:" : redisKeyPrefix;
+        return p + LOCK_SUFFIX + userId;
+    }
+
+    /**
+     * True while this thread is inside a warm fan-out (avoids recursive sibling
+     * warm).
+     */
     public boolean isWarming() {
         return Boolean.TRUE.equals(IN_WARM.get());
     }
@@ -50,7 +69,7 @@ public class PortfolioSummaryWarmService {
     public PortfolioSummaryWarmService(
             @Lazy PortfolioOverviewService overviewService,
             PortfolioService portfolioService,
-            StringRedisTemplate stringRedisTemplate,
+            @org.springframework.lang.Nullable StringRedisTemplate stringRedisTemplate,
             @org.springframework.lang.Nullable CashSessionClock cashSessionClock) {
         this.overviewService = overviewService;
         this.portfolioService = portfolioService;
@@ -62,10 +81,16 @@ public class PortfolioSummaryWarmService {
         if (userId == null || userId.isBlank() || stringRedisTemplate == null) {
             return;
         }
+        long now = System.currentTimeMillis();
+        Long prev = lastMarkedActiveMs.get(userId);
+        if (prev != null && (now - prev) < MARK_ACTIVE_DEBOUNCE_MS) {
+            return;
+        }
+        lastMarkedActiveMs.put(userId, now);
         try {
-            long exp = System.currentTimeMillis() + ACTIVE_TTL.toMillis();
-            stringRedisTemplate.opsForZSet().add(ACTIVE_ZSET, userId, exp);
-        } catch (Exception e) {
+            long exp = now + ACTIVE_TTL.toMillis();
+            stringRedisTemplate.opsForZSet().add(activeZSetKey(), userId, exp);
+        } catch (Throwable e) {
             log.debug("[SummaryWarm] markActive skipped: {}", e.getMessage());
         }
     }
@@ -76,11 +101,15 @@ public class PortfolioSummaryWarmService {
     }
 
     /**
-     * After a request hits one key, warm the sibling interval + All/books in background.
+     * After a request hits one key, warm the sibling interval + All/books in
+     * background.
      */
     @Async("taskExecutor")
     public void warmSiblingsAsync(String userId, String portfolioId, TimeInterval hitInterval) {
         if (!warmEnabled || userId == null || userId.isBlank() || !isCashOpen() || isWarming()) {
+            return;
+        }
+        if (!tryLock(userId + ":sibling")) {
             return;
         }
         markActive(userId);
@@ -89,21 +118,23 @@ public class PortfolioSummaryWarmService {
                 : TimeInterval.ONE_DAY;
         IN_WARM.set(true);
         try {
+            // Only warm the sibling interval (plus All aggregate on single-book switch);
+            // avoid 13-book fan-out storms on single-vCPU pods.
             if (portfolioId == null || portfolioId.isBlank() || portfolioId.startsWith("all:")) {
-                overviewService.overviewPortfolio(userId, other, null);
-                for (String bookId : brokerBookIds(userId)) {
-                    overviewService.overviewPortfolio(userId, bookId, TimeInterval.OVERALL);
-                    overviewService.overviewPortfolio(userId, bookId, TimeInterval.ONE_DAY);
-                }
+                String persona = (portfolioId != null && portfolioId.startsWith("all:")
+                        && !"all:you".equals(portfolioId))
+                                ? portfolioId.substring("all:".length())
+                                : null;
+                overviewService.overviewPortfolio(userId, other, persona);
             } else {
                 overviewService.overviewPortfolio(userId, portfolioId, other);
                 overviewService.overviewPortfolio(userId, TimeInterval.OVERALL, null);
-                overviewService.overviewPortfolio(userId, TimeInterval.ONE_DAY, null);
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[SummaryWarm] sibling warm failed user={}: {}", userId, e.getMessage());
         } finally {
             IN_WARM.remove();
+            releaseLock(userId + ":sibling");
         }
     }
 
@@ -117,15 +148,10 @@ public class PortfolioSummaryWarmService {
         IN_WARM.set(true);
         try {
             markActive(userId);
-            log.info("[SummaryWarm] warming user={}", userId);
+            log.debug("[SummaryWarm] warming aggregates user={}", userId);
             overviewService.overviewPortfolio(userId, TimeInterval.OVERALL, null);
             overviewService.overviewPortfolio(userId, TimeInterval.ONE_DAY, null);
-            for (String bookId : brokerBookIds(userId)) {
-                overviewService.overviewPortfolio(userId, bookId, TimeInterval.OVERALL);
-                overviewService.overviewPortfolio(userId, bookId, TimeInterval.ONE_DAY);
-            }
-            log.info("[SummaryWarm] done user={}", userId);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[SummaryWarm] warm failed user={}: {}", userId, e.getMessage());
         } finally {
             IN_WARM.remove();
@@ -133,22 +159,23 @@ public class PortfolioSummaryWarmService {
         }
     }
 
-    @Scheduled(fixedDelayString = "${portfolio.summary.warm-interval-ms:50000}")
+    @Scheduled(fixedDelayString = "${portfolio.summary.warm-interval-ms:120000}")
     public void scheduledWarmActiveUsers() {
         if (!warmEnabled || !isCashOpen() || stringRedisTemplate == null) {
             return;
         }
         long now = System.currentTimeMillis();
         try {
-            stringRedisTemplate.opsForZSet().removeRangeByScore(ACTIVE_ZSET, 0, now);
-            Set<String> users = stringRedisTemplate.opsForZSet().rangeByScore(ACTIVE_ZSET, now, Double.POSITIVE_INFINITY);
+            String zsetKey = activeZSetKey();
+            stringRedisTemplate.opsForZSet().removeRangeByScore(zsetKey, 0, now);
+            Set<String> users = stringRedisTemplate.opsForZSet().rangeByScore(zsetKey, now, Double.POSITIVE_INFINITY);
             if (users == null || users.isEmpty()) {
                 return;
             }
             for (String userId : users) {
                 warmUserAsync(userId);
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[SummaryWarm] scheduled sweep failed: {}", e.getMessage());
         }
     }
@@ -184,9 +211,9 @@ public class PortfolioSummaryWarmService {
         }
         try {
             Boolean ok = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(LOCK_PREFIX + userId, "1", LOCK_TTL);
+                    .setIfAbsent(lockKey(userId), "1", LOCK_TTL);
             return Boolean.TRUE.equals(ok);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.debug("[SummaryWarm] lock redis failed, local: {}", e.getMessage());
             return localLock(userId);
         }
@@ -195,16 +222,15 @@ public class PortfolioSummaryWarmService {
     private void releaseLock(String userId) {
         if (stringRedisTemplate != null) {
             try {
-                stringRedisTemplate.delete(LOCK_PREFIX + userId);
-            } catch (Exception ignored) {
+                stringRedisTemplate.delete(lockKey(userId));
+            } catch (Throwable ignored) {
                 // ignore
             }
         }
         localLocks.remove(userId);
     }
 
-    private final java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean> localLocks =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean> localLocks = new java.util.concurrent.ConcurrentHashMap<>();
 
     private boolean localLock(String userId) {
         AtomicBoolean flag = localLocks.computeIfAbsent(userId, k -> new AtomicBoolean(false));

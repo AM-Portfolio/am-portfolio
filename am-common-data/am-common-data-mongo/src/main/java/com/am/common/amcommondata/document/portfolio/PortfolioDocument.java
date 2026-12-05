@@ -48,6 +48,10 @@ import lombok.experimental.SuperBuilder;
         def = "{'owner': 1}",
         unique = true,
         partialFilter = "{'portfolioKind':'DEMO'}")
+// Fast owner + kind scans for getPortfoliosByUserId & broker/household filters.
+@org.springframework.data.mongodb.core.index.CompoundIndex(
+        name = "owner_kind_idx",
+        def = "{'owner': 1, 'portfolioKind': 1}")
 public class PortfolioDocument extends BaseDocument {
     @Field("name")
     private String name;

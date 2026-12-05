@@ -53,12 +53,13 @@ spring:
       port: ${PROJ_REDIS_PORT}
       password: ${PROJ_REDIS_PASSWORD}
       username: ${PROJ_REDIS_USERNAME:}
+      timeout-ms: ${REDIS_COMMAND_TIMEOUT_MS:350}
       portfolio-mover:
         ttl: 900 # 15 minutes in seconds
         key-prefix: "${REDIS_KEY_PREFIX:portfolio:}analysis:"
       portfolio-summary:
-        ttl: 300 # 5 minutes off-hours sticky AS_OF / document NAV
-        cash-hours-ttl: 90 # live reprice window while cash session is open
+        ttl: 300 # 5 minutes sticky SWR NAV
+        cash-hours-ttl: 90 # background refresh window while cash session is open
         key-prefix: "${REDIS_KEY_PREFIX:portfolio:}summary:"
       portfolio-heatmap:
         ttl: 900 # off-hours; cash hours use cash-hours-ttl
@@ -68,40 +69,50 @@ spring:
         key-prefix: "${REDIS_KEY_PREFIX:portfolio:}mktdata:"
         # Note: TTL is computed dynamically by PortfolioMarketDataRedisService.computeSmartTtl()
       portfolio-holdings:
-        ttl: 300 # 5 minutes off-hours; cash hours use smart 90s TTL in PortfolioHoldingsRedisService
+        ttl: 300 # 5 minutes sticky holdings structure
+        cash-hours-ttl: 300 # 5 minutes cash hours (SWR reprices asynchronously)
         key-prefix: "${REDIS_KEY_PREFIX:portfolio:}holdings:"
+      portfolio-sector:
+        ttl: 86400
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}sector:"
+      portfolio-advanced:
+        ttl: 300
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}advanced:"
+      portfolio-overview-cache:
+        ttl: 120
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}hub:"
       portfolio-intel:
         ttl: 300 # 5 minutes — keep Summary/X-Ray on one calc window outside live session
-        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}intel:v3:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}intel:v4:"
       portfolio-intel-hist:
         ttl: 300 # seconds — regression β / history for stress (longer than Overview)
         key-prefix: "${REDIS_KEY_PREFIX:portfolio:}intel-hist:v1:"
       basket-etf:
         ttl: 86400 # 24 hours — enriched ETF constituents
-        key-prefix: "${REDIS_KEY_PREFIX:basket:}etf:enriched:v6:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}basket:etf:enriched:v6:"
       basket-secmatch:
         ttl: 21600 # 6 hours — security name→ISIN matches
-        key-prefix: "${REDIS_KEY_PREFIX:basket:}secmatch:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}basket:secmatch:"
       basket-catalog:
         ttl: 3600 # 1 hour — curated basket themes
-        key-prefix: "${REDIS_KEY_PREFIX:basket:}catalog:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}basket:catalog:"
       market-indices:
         ttl: 129600 # 30 Days in seconds
-        key-prefix: "market-indices:indices:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}market-indices:indices:"
         historical:
-          key-prefix: "market-indices:historical-indices:"
+          key-prefix: "${REDIS_KEY_PREFIX:portfolio:}market-indices:historical-indices:"
           ttl: 129600 # 30 Days in seconds
       stock:
         ttl: 129600 # 30 Days in seconds
-        key-prefix: "stock:price:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}stock:price:"
         historical:
-          key-prefix: "stock:historical-price:"
+          key-prefix: "${REDIS_KEY_PREFIX:portfolio:}stock:historical-price:"
           ttl: 129600 # 30 Days in seconds
       stock-indices:
         ttl: 129600 # 30 Days in seconds
-        key-prefix: "stock-indices:data:"
+        key-prefix: "${REDIS_KEY_PREFIX:portfolio:}stock-indices:data:"
         historical:
-          key-prefix: "stock-indices:historical-data:"
+          key-prefix: "${REDIS_KEY_PREFIX:portfolio:}stock-indices:historical-data:"
           ttl: 129600 # 30 Days in seconds
     mongodb:
       # MONGODB_CONNECTION_URL is injected by Vault in all environments (dev/staging/prod).
@@ -215,6 +226,10 @@ server:
     min-spare-threads: 30
     max-connections: 4096
     accept-count: 100
+  compression:
+    enabled: true
+    min-response-size: 1024
+    mime-types: application/json,text/plain
 
 etf:
   url: ${ETF_API_URL:http://localhost:8022}
@@ -304,9 +319,12 @@ logging:
     com.portfolio.api: INFO
     com.portfolio.marketdata: INFO
     com.portfolio.model: INFO
+    com.portfolio.kafka.consumer.StockPriceUpdateConsumerService: WARN
+    com.portfolio.redis.service.StockPriceRedisService: WARN
+    org.springframework.data.mongodb.core.MongoTemplate: WARN
     com.am.common: INFO
     com.am.common.amcommondata: INFO
-    org.springframework.kafka: INFO
+    org.springframework.kafka: WARN
 
 # Management/Actuator Configuration
 management:
@@ -399,7 +417,7 @@ portfolio:
     enabled: ${PORTFOLIO_REDIS_ENABLED:false}
   summary:
     warm-enabled: ${PORTFOLIO_SUMMARY_WARM_ENABLED:true}
-    warm-interval-ms: ${PORTFOLIO_SUMMARY_WARM_INTERVAL_MS:50000}
+    warm-interval-ms: ${PORTFOLIO_SUMMARY_WARM_INTERVAL_MS:120000}
   snapshot:
     freshness-minutes: ${PORTFOLIO_SNAPSHOT_FRESHNESS_MINUTES:5}
     # 1D lookback must span weekends/holidays; callers still pick latest prior-session snap.
@@ -408,11 +426,11 @@ portfolio:
     # Primary history benchmark (beta / relative return). Use "SENSEX" or "NIFTY 50".
     primary-benchmark-symbol: ${PORTFOLIO_INTEL_BENCHMARK:NIFTY 50}
     history-lookback-days: ${PORTFOLIO_INTEL_HISTORY_LOOKBACK_DAYS:60}
-    history-timeout-ms: ${PORTFOLIO_INTEL_HISTORY_TIMEOUT_MS:800}
+    history-timeout-ms: ${PORTFOLIO_INTEL_HISTORY_TIMEOUT_MS:500}
     # Stress / intel β load — longer than soft timeout so MD hist can succeed once and fill cache
     history-timeout-stress-ms: ${PORTFOLIO_INTEL_HISTORY_TIMEOUT_STRESS_MS:20000}
     # Soft fail-open for stress when intel-hist cold; background fetch still warms Redis
-    history-timeout-stress-soft-ms: ${PORTFOLIO_INTEL_HISTORY_TIMEOUT_STRESS_SOFT_MS:2500}
+    history-timeout-stress-soft-ms: ${PORTFOLIO_INTEL_HISTORY_TIMEOUT_STRESS_SOFT_MS:650}
     # A/B/C diversification + annualized vol; default false keeps legacy count formula
     health-v2: ${PORTFOLIO_INTEL_HEALTH_V2:false}
     risk:
@@ -507,7 +525,7 @@ portfolio:
         ELECTION_2024:
           type: UNIFORM
           shock-pct: -18.0
-          description: "Uniform -18% * betaProxy (Election Jun 2024)" 
+          description: "Uniform -18% * betaProxy (Election Jun 2024)"
 
 growthbook:
   api-host: ${GROWTHBOOK_API_HOST:https://growthbook.asrax.in/gbapi}

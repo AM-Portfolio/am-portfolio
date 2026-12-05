@@ -25,7 +25,7 @@ public class PortfolioIntelligenceHistoryRedisService {
     @Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 
-    @Value("${spring.data.redis.portfolio-intel-hist.key-prefix:portfolio:intel-hist:v1:}")
+    @Value("${spring.data.redis.portfolio-intel-hist.key-prefix:${REDIS_KEY_PREFIX:portfolio:}intel-hist:v1:}")
     private String keyPrefix;
 
     @Value("${spring.data.redis.portfolio-intel-hist.ttl:300}")

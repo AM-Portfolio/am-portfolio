@@ -4,10 +4,6 @@ vault:
       mappings:
         JWT_SECRET: "JWT_SECRET"
         INTERNAL_SECRET_KEY: "SECRET_KEY"
-    portfolio:
-      mappings:
-        # ACL prefix for this service. Dev Vault value is am-portfolio-dev:
-        REDIS_KEY_PREFIX: "REDIS_KEY_PREFIX"
     parser:
       mappings:
         ETF_API_URL: "URL"

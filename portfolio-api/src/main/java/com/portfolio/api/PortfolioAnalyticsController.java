@@ -16,7 +16,6 @@ import com.portfolio.model.analytics.intelligence.StressRequest;
 import com.portfolio.model.analytics.intelligence.StressResponse;
 import com.portfolio.model.analytics.intelligence.WhatIfRequest;
 import com.portfolio.model.analytics.intelligence.WhatIfResponse;
-import com.portfolio.model.analytics.intelligence.XRayDto;
 import com.portfolio.model.analytics.lookthrough.HeatmapLookthroughResponse;
 import com.portfolio.model.analytics.request.AdvancedAnalyticsRequest;
 import com.portfolio.model.analytics.request.CoreIdentifiers;
@@ -24,7 +23,6 @@ import com.portfolio.model.analytics.request.FeatureToggles;
 import com.portfolio.model.analytics.response.AdvancedAnalyticsResponse;
 import com.portfolio.model.TimeInterval;
 import com.portfolio.model.portfolio.v1.PortfolioSummaryV1;
-import com.portfolio.redis.service.PortfolioIntelligenceRedisService;
 import com.portfolio.service.PortfolioDashboardService;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -41,7 +39,8 @@ import org.springframework.web.bind.annotation.*;
 
 /**
  * REST controller for portfolio analytics.
- * Literal {@code /all/**} routes are registered before {@code /{portfolioId}/**}.
+ * Literal {@code /all/**} routes are registered before
+ * {@code /{portfolioId}/**}.
  */
 @RestController
 @RequestMapping("/v1/analytics/portfolio")
@@ -55,7 +54,6 @@ public class PortfolioAnalyticsController {
     private final PortfolioOwnerAssert portfolioOwnerAssert;
     private final PortfolioIntelligenceService portfolioIntelligenceService;
     private final AggregatePortfolioLoader aggregatePortfolioLoader;
-    private final PortfolioIntelligenceRedisService portfolioIntelligenceRedisService;
     private final HeatmapLookthroughService heatmapLookthroughService;
 
     // ── All-Portfolios aggregate (literal paths; before /{portfolioId}/**) ──
@@ -66,11 +64,19 @@ public class PortfolioAnalyticsController {
             @RequestBody(required = false) AdvancedAnalyticsRequest request,
             @RequestParam(required = false) String persona) {
         String userId = UserContext.getUserIdOrThrow();
-        PortfolioModelV1 merged = aggregatePortfolioLoader.loadMerged(userId, persona);
         request = normalizeAdvancedRequest(request, AggregatePortfolioKeys.RESPONSE_PORTFOLIO_ID);
-        request.setPrefetchedPortfolio(merged);
         request.setCacheOwnerUserId(userId);
         request.setCachePersona(persona);
+        var cachedAdv = portfolioAnalyticsFacade.getCachedAdvancedAnalytics(request);
+        if (cachedAdv.isPresent()) {
+            AdvancedAnalyticsResponse hit = cachedAdv.get();
+            hit.setPortfolioId(AggregatePortfolioKeys.RESPONSE_PORTFOLIO_ID);
+            return ResponseEntity.ok(hit);
+        }
+        PortfolioModelV1 merged = (persona == null || persona.isBlank())
+                ? aggregatePortfolioLoader.loadMerged(userId)
+                : aggregatePortfolioLoader.loadMerged(userId, persona);
+        request.setPrefetchedPortfolio(merged);
         log.info("REST request for advanced analytics on ALL portfolios user={}", userId);
 
         AdvancedAnalyticsResponse response = portfolioAnalyticsFacade.calculateAdvancedAnalytics(request);
@@ -116,96 +122,31 @@ public class PortfolioAnalyticsController {
             @RequestParam(required = false) String persona,
             @RequestParam(required = false) Double nav) {
         String userId = UserContext.getUserIdOrThrow();
-        String cacheKey = AggregatePortfolioKeys.cacheKey(userId)
-                + (persona == null || persona.isBlank() ? "" : ":" + persona.trim());
-        // Skip Mongo merge when Overview intel is already warm in Redis.
-        var cached = portfolioIntelligenceRedisService.get(cacheKey);
-        PortfolioIntelligenceResponse intel;
-        if (cached.isPresent() && isUsableIntelCache(cached.get())) {
-            log.info("REST request for intelligence on ALL portfolios user={} cache=hit", userId);
-            intel = portfolioIntelligenceService.withAggregatePortfolioWeights(userId, persona, cached.get());
-        } else {
-            PortfolioModelV1 merged = aggregatePortfolioLoader.loadMerged(userId, persona);
-            log.info("REST request for intelligence on ALL portfolios user={} cache=miss", userId);
-            intel = portfolioIntelligenceService.withAggregatePortfolioWeights(
-                    userId, persona, portfolioIntelligenceService.intelligence(cacheKey, merged));
-        }
-        return ResponseEntity.ok(alignIntelNav(
-                intel,
+        return ResponseEntity.ok(portfolioIntelligenceService.resolveAllIntelligence(
+                userId,
+                persona,
                 nav,
                 () -> portfolioDashboardService.overviewPortfolio(userId, TimeInterval.ONE_DAY, persona)));
-    }
-
-    /** Empty / zero-NAV poison must not stick as a warm hit (confidence alone was keeping 0 NAV). */
-    private static boolean isUsableIntelCache(
-            com.portfolio.model.analytics.intelligence.PortfolioIntelligenceResponse cached) {
-        if (cached == null) {
-            return false;
-        }
-        var xray = cached.getXray();
-        return xray != null && xray.getTotalValue() != null && xray.getTotalValue() > 0;
-    }
-
-    /** Summary KPIs are SoT; pin X-Ray headline NAV to the sticky overview window. */
-    private static PortfolioIntelligenceResponse alignXrayNavToSummary(
-            PortfolioIntelligenceResponse intel, PortfolioSummaryV1 summary) {
-        if (intel == null || summary == null || summary.getCurrentValue() == null
-                || summary.getCurrentValue() <= 0) {
-            return intel;
-        }
-        return alignXrayNavToValue(intel, summary.getCurrentValue());
-    }
-
-    private static PortfolioIntelligenceResponse alignXrayNavToValue(
-            PortfolioIntelligenceResponse intel, double nav) {
-        if (intel == null || nav <= 0) {
-            return intel;
-        }
-        XRayDto xray = intel.getXray();
-        if (xray == null) {
-            xray = XRayDto.builder().build();
-            intel.setXray(xray);
-        }
-        xray.setTotalValue(nav);
-        return intel;
-    }
-
-    /**
-     * Prefer client NAV (already painted KPI) over a second live overview call.
-     * Overview fallback is soft-bounded — dig verify showed it can hang for tens of
-     * seconds on some books; never block intelligence behind that.
-     */
-    private PortfolioIntelligenceResponse alignIntelNav(
-            PortfolioIntelligenceResponse intel,
-            Double clientNav,
-            java.util.function.Supplier<PortfolioSummaryV1> overviewSupplier) {
-        if (clientNav != null && clientNav > 0) {
-            return alignXrayNavToValue(intel, clientNav);
-        }
-        try {
-            PortfolioSummaryV1 summary = java.util.concurrent.CompletableFuture
-                    .supplyAsync(overviewSupplier)
-                    .orTimeout(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .exceptionally(ex -> {
-                        log.warn("Intel NAV overview fallback soft-timeout: {}", ex.getMessage());
-                        return null;
-                    })
-                    .join();
-            return alignXrayNavToSummary(intel, summary);
-        } catch (Exception e) {
-            log.warn("Intel NAV align skipped overview fallback: {}", e.getMessage());
-            return intel;
-        }
     }
 
     @Operation(summary = "All-portfolios stress", operationId = "runAllPortfoliosStress")
     @PostMapping("/all/stress")
     public ResponseEntity<StressResponse> runAllStress(
-            @RequestBody(required = false) StressRequest request) {
+            @RequestBody(required = false) StressRequest request,
+            @RequestParam(required = false) String persona) {
         String userId = UserContext.getUserIdOrThrow();
-        String cacheKey = AggregatePortfolioKeys.cacheKey(userId);
-        PortfolioModelV1 merged = aggregatePortfolioLoader.loadMerged(userId);
-        log.info("REST request for stress on ALL portfolios user={}", userId);
+        String cacheKey = AggregatePortfolioKeys.cacheKey(userId)
+                + (persona == null || persona.isBlank() ? "" : ":" + persona.trim());
+        var cachedStress = portfolioIntelligenceService.getCachedStress(cacheKey, request);
+        if (cachedStress.isPresent()) {
+            StressResponse hit = cachedStress.get();
+            hit.setPortfolioId(AggregatePortfolioKeys.RESPONSE_PORTFOLIO_ID);
+            return ResponseEntity.ok(hit);
+        }
+        PortfolioModelV1 merged = (persona == null || persona.isBlank())
+                ? aggregatePortfolioLoader.loadMerged(userId)
+                : aggregatePortfolioLoader.loadMerged(userId, persona);
+        log.info("REST request for stress on ALL portfolios user={} persona={}", userId, persona);
         return ResponseEntity.ok(portfolioIntelligenceService.stress(cacheKey, request, merged));
     }
 
@@ -221,10 +162,7 @@ public class PortfolioAnalyticsController {
 
     // ── Single portfolio ──
 
-    @Operation(
-            summary = "Heatmap scheme lookthrough",
-            description = "Fund → sector → stock constituents for one ETF/MF tile. Requires portfolio ownership.",
-            operationId = "getHeatmapLookthrough")
+    @Operation(summary = "Heatmap scheme lookthrough", description = "Fund → sector → stock constituents for one ETF/MF tile. Requires portfolio ownership.", operationId = "getHeatmapLookthrough")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Lookthrough resolved", content = @Content(mediaType = "application/json", schema = @Schema(implementation = HeatmapLookthroughResponse.class))),
             @ApiResponse(responseCode = "400", description = "Invalid portfolioId or schemeIsin"),
@@ -279,8 +217,7 @@ public class PortfolioAnalyticsController {
                 if (request.getTimeFrame() != null) {
                     interval = TimeInterval.fromCode(request.getTimeFrame().name());
                 }
-                PortfolioSummaryV1 summary =
-                        portfolioDashboardService.overviewPortfolio(userId, portfolioId, interval);
+                PortfolioSummaryV1 summary = portfolioDashboardService.overviewPortfolio(userId, portfolioId, interval);
                 if (summary != null) {
                     summary.setMarketCapHoldings(null);
                     summary.setSectorialHoldings(null);
@@ -314,19 +251,15 @@ public class PortfolioAnalyticsController {
         var portfolio = portfolioOwnerAssert.requireOwner(portfolioId);
         log.info("REST request for intelligence on portfolio: {}", portfolioId);
         String userId = UserContext.getUserIdOrThrow();
-        PortfolioIntelligenceResponse intel =
-                portfolioIntelligenceService.intelligence(portfolioId, portfolio);
-        intel = portfolioIntelligenceService.withSingleBookPortfolioWeights(portfolio, portfolioId, intel);
-        return ResponseEntity.ok(alignIntelNav(
-                intel,
+        return ResponseEntity.ok(portfolioIntelligenceService.resolvePortfolioIntelligence(
+                portfolio,
+                portfolioId,
+                userId,
                 nav,
                 () -> portfolioDashboardService.overviewPortfolio(userId, portfolioId, TimeInterval.ONE_DAY)));
     }
 
-    @Operation(
-            summary = "Intelligence typeahead suggest",
-            description = "Context-aware suggestions: STRESS_SECTOR | WHAT_IF_SYMBOL | WHAT_IF_SECTOR | CLASS_ADD_NAME",
-            operationId = "suggestPortfolioIntelligence")
+    @Operation(summary = "Intelligence typeahead suggest", description = "Context-aware suggestions: STRESS_SECTOR | WHAT_IF_SYMBOL | WHAT_IF_SECTOR | CLASS_ADD_NAME", operationId = "suggestPortfolioIntelligence")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Suggestions", content = @Content(mediaType = "application/json", schema = @Schema(implementation = IntelligenceSuggestResponse.class))),
             @ApiResponse(responseCode = "401", description = "Unauthenticated"),

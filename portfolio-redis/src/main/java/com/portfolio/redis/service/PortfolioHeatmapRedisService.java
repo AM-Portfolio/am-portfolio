@@ -21,13 +21,13 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @RequiredArgsConstructor
 public class PortfolioHeatmapRedisService {
-    
+
     @org.springframework.beans.factory.annotation.Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
     private final RedisTemplate<String, Heatmap> portfolioHeatmapRedisTemplate;
     private final ObjectProvider<CashSessionClock> cashSessionClock;
 
-    @Value("${spring.data.redis.portfolio-heatmap.key-prefix:portfolio:heatmap:}")
+    @Value("${spring.data.redis.portfolio-heatmap.key-prefix:${REDIS_KEY_PREFIX:portfolio:}heatmap:}")
     private String portfolioHeatmapKeyPrefix;
 
     @Value("${spring.data.redis.portfolio-heatmap.ttl:900}")
@@ -45,26 +45,26 @@ public class PortfolioHeatmapRedisService {
     @Async("taskExecutor")
     public CompletableFuture<Void> cacheHeatmap(
             Heatmap heatmap, String portfolioId, TimeFrameRequest interval, String userId, String persona) {
-        if (!isRedisEnabled) return java.util.concurrent.CompletableFuture.completedFuture(null);
+        if (!isRedisEnabled)
+            return java.util.concurrent.CompletableFuture.completedFuture(null);
         if (heatmap == null || heatmap.getSectors() == null || heatmap.getSectors().isEmpty()) {
             log.debug("Skipping cache of empty heatmap for portfolio: {}", portfolioId);
             return CompletableFuture.completedFuture(null);
         }
-        log.info("Starting async caching of portfolio heatmap - Portfolio: {}, Interval: {}", 
-            portfolioId, interval != null ? interval.getTimeFrame() : "null");
-        
+        log.info("Starting async caching of portfolio heatmap - Portfolio: {}, Interval: {}",
+                portfolioId, interval != null ? interval.getTimeFrame() : "null");
+
         String key = buildKey(portfolioId, interval, userId, persona);
         log.debug("Generated cache key: {} for portfolio: {}", key, portfolioId);
-        
+
         try {
             Duration ttl = resolveTtl();
             log.debug("Setting cache with TTL: {} seconds for key: {}", ttl.getSeconds(), key);
             portfolioHeatmapRedisTemplate.opsForValue().set(key, heatmap, ttl);
-            log.info("Successfully cached portfolio heatmap - Portfolio: {}, Key: {}, TTL: {} seconds", 
-                portfolioId, key, ttl.getSeconds());
-        } catch (Exception e) {
-            log.error("Error caching portfolio heatmap - Portfolio: {}, Key: {}, Error: {}", 
-                portfolioId, key, e.getMessage(), e);
+            log.info("Successfully cached portfolio heatmap - Portfolio: {}, Key: {}, TTL: {} seconds",
+                    portfolioId, key, ttl.getSeconds());
+        } catch (Throwable e) {
+            log.warn("Error caching portfolio heatmap (fail-open) key={}: {}", key, e.getMessage());
         }
         return CompletableFuture.completedFuture(null);
     }
@@ -95,27 +95,27 @@ public class PortfolioHeatmapRedisService {
 
     public Optional<Heatmap> getCachedHeatmap(
             String portfolioId, TimeFrameRequest interval, String userId, String persona) {
-        if (!isRedisEnabled) return java.util.Optional.empty();
-        log.info("Retrieving latest portfolio heatmap - Portfolio: {}, Interval: {}", 
-            portfolioId, interval != null ? interval.getTimeFrame() : "null");
-            
+        if (!isRedisEnabled)
+            return java.util.Optional.empty();
+        log.info("Retrieving latest portfolio heatmap - Portfolio: {}, Interval: {}",
+                portfolioId, interval != null ? interval.getTimeFrame() : "null");
+
         String key = buildKey(portfolioId, interval, userId, persona);
         log.debug("Generated cache key: {} for portfolio: {}", key, portfolioId);
-        
+
         try {
             Heatmap heatmap = portfolioHeatmapRedisTemplate.opsForValue().get(key);
-            
+
             if (heatmap != null && heatmap.getSectors() != null && !heatmap.getSectors().isEmpty()) {
                 log.info("Found portfolio heatmap in cache - Portfolio: {}, Key: {}", portfolioId, key);
                 return Optional.of(heatmap);
             } else {
                 log.debug("No portfolio heatmap found in cache - Portfolio: {}, Key: {}", portfolioId, key);
             }
-        } catch (Exception e) {
-            log.error("Error retrieving portfolio heatmap from cache - Portfolio: {}, Key: {}, Error: {}", 
-                portfolioId, key, e.getMessage(), e);
+        } catch (Throwable e) {
+            log.warn("Error retrieving portfolio heatmap from cache (fail-open) key={}: {}", key, e.getMessage());
         }
-        
+
         return Optional.empty();
     }
 
@@ -124,8 +124,10 @@ public class PortfolioHeatmapRedisService {
     }
 
     private String buildKey(String portfolioId, TimeFrameRequest interval, String userId, String persona) {
-        String intervalCode = interval != null && interval.getTimeFrame() != null ? interval.getTimeFrame().getValue() : "all";
-        String fromDate = interval != null && interval.getFromDate() != null ? interval.getFromDate().toString() : "null";
+        String intervalCode = interval != null && interval.getTimeFrame() != null ? interval.getTimeFrame().getValue()
+                : "all";
+        String fromDate = interval != null && interval.getFromDate() != null ? interval.getFromDate().toString()
+                : "null";
         String toDate = interval != null && interval.getToDate() != null ? interval.getToDate().toString() : "null";
         String scope = "ALL";
         String owner = userId;
@@ -158,14 +160,20 @@ public class PortfolioHeatmapRedisService {
         }
         try {
             String pattern = portfolioHeatmapKeyPrefix + "sec4:" + userId + ":*";
-            var keys = portfolioHeatmapRedisTemplate.keys(pattern);
-            if (keys != null && !keys.isEmpty()) {
-                portfolioHeatmapRedisTemplate.delete(keys);
-                log.info("Evicted {} heatmap cache keys for user {}", keys.size(), userId);
+            java.util.List<String> matched = new java.util.ArrayList<>();
+            var scanOptions = org.springframework.data.redis.core.ScanOptions.scanOptions()
+                    .match(pattern)
+                    .count(200)
+                    .build();
+            try (var cursor = portfolioHeatmapRedisTemplate.scan(scanOptions)) {
+                cursor.forEachRemaining(matched::add);
             }
-        } catch (Exception e) {
+            if (!matched.isEmpty()) {
+                portfolioHeatmapRedisTemplate.delete(matched);
+                log.info("Evicted {} heatmap cache keys for user {}", matched.size(), userId);
+            }
+        } catch (Throwable e) {
             log.warn("Heatmap evict failed for user {}: {}", userId, e.getMessage());
         }
     }
 }
-

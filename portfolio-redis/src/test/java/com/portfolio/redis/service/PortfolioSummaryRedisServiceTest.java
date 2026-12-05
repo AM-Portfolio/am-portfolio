@@ -14,6 +14,8 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -50,16 +52,28 @@ class PortfolioSummaryRedisServiceTest {
         assertTrue(result.isPresent());
     }
 
-    @Test void getLatestSummary_found_stale_deletesAndReturnsEmpty() {
+    @Test void getLatestSummary_found_stale_returnsEmptyWithoutDeleting() {
         TimeInterval ti = interval("1h", Duration.ofHours(1));
         PortfolioSummaryV1 summary = new PortfolioSummaryV1();
         summary.setLastUpdated(LocalDateTime.now().minusDays(2)); // stale
         when(valueOps.get("ps:user1:all:1h")).thenReturn(summary);
-        when(portfolioSummaryRedisTemplate.delete("ps:user1:all:1h")).thenReturn(true);
 
         Optional<PortfolioSummaryV1> result = service.getLatestSummary("user1", ti);
         assertTrue(result.isEmpty());
-        verify(portfolioSummaryRedisTemplate).delete("ps:user1:all:1h");
+        verify(portfolioSummaryRedisTemplate, never()).delete(anyString());
+    }
+
+    @Test void getLatestSummariesBatch_returnsOnlyFoundNonNullEntries() {
+        TimeInterval ti = interval("all", Duration.ofDays(365));
+        PortfolioSummaryV1 s1 = new PortfolioSummaryV1();
+        s1.setCurrentValue(1250.0);
+        when(valueOps.multiGet(List.of("ps:user1:p1:all", "ps:user1:p2:all")))
+                .thenReturn(java.util.Arrays.asList(s1, null));
+
+        Map<String, PortfolioSummaryV1> batch = service.getLatestSummariesBatch("user1", ti, List.of("p1", "p2"));
+        assertEquals(1, batch.size());
+        assertEquals(1250.0, batch.get("p1").getCurrentValue());
+        assertFalse(batch.containsKey("p2"));
     }
 
     @Test void getLatestSummary_notFound() {

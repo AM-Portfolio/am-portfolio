@@ -47,24 +47,38 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
- * Builds {@link PortfolioIntelligenceSnapshot} from portfolio holdings + live prices + optional history.
- * History/vol/beta/performance omitted when series unavailable or timed out ({@code historyPoints < 20}).
+ * Builds {@link PortfolioIntelligenceSnapshot} from portfolio holdings + live
+ * prices + optional history.
+ * History/vol/beta/performance omitted when series unavailable or timed out
+ * ({@code historyPoints < 20}).
  */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class PortfolioIntelligenceSnapshotFactory {
 
-    /** Default primary benchmark; override via portfolio.intelligence.primary-benchmark-symbol (e.g. SENSEX). */
+    /**
+     * Default primary benchmark; override via
+     * portfolio.intelligence.primary-benchmark-symbol (e.g. SENSEX).
+     */
     public static final String NIFTY_SYMBOL = "NIFTY 50";
     public static final int HISTORY_LOOKBACK_DAYS = 60;
-    public static final long HISTORY_TIMEOUT_MS = 800L;
+    public static final long HISTORY_TIMEOUT_MS = 500L;
     public static final long HISTORY_TIMEOUT_STRESS_MS = 20_000L;
-    /** Soft fail-open for stress when intel-hist is cold (background fetch continues). */
-    public static final long HISTORY_TIMEOUT_STRESS_SOFT_MS = 2_500L;
-    /** Overview wall clock for symbol resolve + quotes + sector, before hist soft-wait. */
+    /**
+     * Soft fail-open for stress when intel-hist is cold (background fetch
+     * continues).
+     */
+    public static final long HISTORY_TIMEOUT_STRESS_SOFT_MS = 650L;
+    /**
+     * Overview wall clock for symbol resolve + quotes + sector, before hist
+     * soft-wait.
+     */
     public static final long OVERVIEW_ENRICH_BUDGET_MS = 700L;
-    /** Whole overview snapshot, including the hist soft-wait, stays inside one second. */
+    /**
+     * Whole overview snapshot, including the hist soft-wait, stays inside one
+     * second.
+     */
     public static final long OVERVIEW_SNAPSHOT_BUDGET_MS = 900L;
     private static final long SYMBOL_RESOLVE_BUDGET_MS = 100L;
     /** Cold hist stays in the background. A cache hit returns immediately. */
@@ -76,24 +90,28 @@ public class PortfolioIntelligenceSnapshotFactory {
     @Value("${portfolio.intelligence.history-lookback-days:60}")
     private int historyLookbackDays;
 
-    @Value("${portfolio.intelligence.history-timeout-ms:800}")
+    @Value("${portfolio.intelligence.history-timeout-ms:500}")
     private long historyTimeoutMs;
 
     @Value("${portfolio.intelligence.history-timeout-stress-ms:20000}")
     private long historyTimeoutStressMs;
 
-    @Value("${portfolio.intelligence.history-timeout-stress-soft-ms:2500}")
+    @Value("${portfolio.intelligence.history-timeout-stress-soft-ms:650}")
     private long historyTimeoutStressSoftMs;
 
     private final PortfolioService portfolioService;
     private final MarketDataService marketDataService;
     private final SecurityDetailsService securityDetailsService;
+    @org.springframework.lang.Nullable
     private final PortfolioIntelligenceHistoryRedisService historyCache;
     private final TradingSymbolResolver tradingSymbolResolver;
     private final MutualFundNavService mutualFundNavService;
 
-    private final ConcurrentHashMap<String, CompletableFuture<HistoryFields>> historyInFlight =
-            new ConcurrentHashMap<>();
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.lang.Nullable
+    private com.portfolio.marketdata.service.SessionQuoteService sessionQuoteService;
+
+    private final ConcurrentHashMap<String, CompletableFuture<HistoryFields>> historyInFlight = new ConcurrentHashMap<>();
 
     private String benchmarkSymbol() {
         return (primaryBenchmarkSymbol == null || primaryBenchmarkSymbol.isBlank())
@@ -115,7 +133,8 @@ public class PortfolioIntelligenceSnapshotFactory {
     }
 
     /**
-     * @param leanSecurity when true, skip SecurityDetailsService (stress path — sectors from equity docs)
+     * @param leanSecurity when true, skip SecurityDetailsService (stress path —
+     *                     sectors from equity docs)
      */
     public PortfolioIntelligenceSnapshot build(
             String portfolioId,
@@ -145,8 +164,11 @@ public class PortfolioIntelligenceSnapshotFactory {
     }
 
     /**
-     * @param responsePortfolioId optional id stamped on the snapshot (e.g. {@code ALL})
-     * @param historyCacheKey optional Redis/history key (e.g. {@code user:{id}:all}); falls back to response id / portfolio UUID
+     * @param responsePortfolioId optional id stamped on the snapshot (e.g.
+     *                            {@code ALL})
+     * @param historyCacheKey     optional Redis/history key (e.g.
+     *                            {@code user:{id}:all}); falls back to response id
+     *                            / portfolio UUID
      */
     public PortfolioIntelligenceSnapshot buildFromPortfolio(
             PortfolioModelV1 portfolio,
@@ -157,7 +179,8 @@ public class PortfolioIntelligenceSnapshotFactory {
     }
 
     /**
-     * @param fetchHistoryIfMiss when false, Redis/L1 hist only; joins in-flight if present, else empty
+     * @param fetchHistoryIfMiss when false, Redis/L1 hist only; joins in-flight if
+     *                           present, else empty
      */
     public PortfolioIntelligenceSnapshot buildFromPortfolio(
             PortfolioModelV1 portfolio,
@@ -170,7 +193,8 @@ public class PortfolioIntelligenceSnapshotFactory {
     }
 
     /**
-     * @param historyTimeoutOverrideMs when &gt; 0, used instead of {@code history-timeout-ms} for network fetch
+     * @param historyTimeoutOverrideMs when &gt; 0, used instead of
+     *                                 {@code history-timeout-ms} for network fetch
      */
     public PortfolioIntelligenceSnapshot buildFromPortfolio(
             PortfolioModelV1 portfolio,
@@ -204,17 +228,23 @@ public class PortfolioIntelligenceSnapshotFactory {
                 ? historyCacheKey
                 : portfolioId;
         List<EquityModel> equities = portfolio.getEquityModels() != null
-                ? portfolio.getEquityModels() : List.of();
+                ? portfolio.getEquityModels()
+                : List.of();
         List<AssetModel> mutualFunds = portfolio.getMutualFunds() != null
-                ? portfolio.getMutualFunds() : List.of();
+                ? portfolio.getMutualFunds()
+                : List.of();
         List<AssetModel> bonds = portfolio.getBonds() != null
-                ? portfolio.getBonds() : List.of();
+                ? portfolio.getBonds()
+                : List.of();
         List<AssetModel> commodities = portfolio.getCommodities() != null
-                ? portfolio.getCommodities() : List.of();
+                ? portfolio.getCommodities()
+                : List.of();
         List<AssetModel> cash = portfolio.getCash() != null
-                ? portfolio.getCash() : List.of();
+                ? portfolio.getCash()
+                : List.of();
         List<AssetModel> npsModels = portfolio.getNpsModels() != null
-                ? portfolio.getNpsModels() : List.of();
+                ? portfolio.getNpsModels()
+                : List.of();
 
         boolean anyHoldings = !equities.isEmpty()
                 || !mutualFunds.isEmpty()
@@ -233,7 +263,8 @@ public class PortfolioIntelligenceSnapshotFactory {
                     .build();
         }
 
-        // One batched ISIN resolve. Per-holding lookups were serial HTTP and held Overview for minutes.
+        // One batched ISIN resolve. Per-holding lookups were serial HTTP and held
+        // Overview for minutes.
         long snapshotStartedMs = System.currentTimeMillis();
         normalizeEquitySymbolsInPlace(equities, SYMBOL_RESOLVE_BUDGET_MS);
 
@@ -245,12 +276,28 @@ public class PortfolioIntelligenceSnapshotFactory {
                 .distinct()
                 .collect(Collectors.toList());
 
+        Map<String, Double> initialQuantities = new HashMap<>();
+        for (EquityModel eq : equities) {
+            if (eq == null || eq.getSymbol() == null || eq.getSymbol().isBlank()
+                    || eq.getQuantity() == null || eq.getQuantity() <= 0) {
+                continue;
+            }
+            initialQuantities.merge(SymbolResolver.normalize(eq.getSymbol()), eq.getQuantity(), Double::sum);
+        }
+        long histBudgetMs = historyTimeoutOverrideMs > 0 ? historyTimeoutOverrideMs : OVERVIEW_HIST_WAIT_MS;
+        CompletableFuture<HistoryFields> histFut = includeHistory
+                ? CompletableFuture.supplyAsync(() -> loadHistoryMetrics(
+                        histKey, symbols, initialQuantities, fetchHistoryIfMiss, histBudgetMs))
+                : CompletableFuture.completedFuture(HistoryFields.empty());
+
         Map<String, MarketData> marketData = Map.of();
         Map<String, SecurityModel> securityDetails = Map.of();
         if (!symbols.isEmpty()) {
             CompletableFuture<Map<String, MarketData>> mdFut = CompletableFuture.supplyAsync(() -> {
                 try {
-                    Map<String, MarketData> raw = marketDataService.getMarketData(symbols);
+                    Map<String, MarketData> raw = sessionQuoteService != null
+                            ? sessionQuoteService.getQuotes(symbols)
+                            : marketDataService.getMarketData(symbols);
                     Map<String, MarketData> normalized = new HashMap<>();
                     if (raw != null) {
                         for (Map.Entry<String, MarketData> entry : raw.entrySet()) {
@@ -276,23 +323,10 @@ public class PortfolioIntelligenceSnapshotFactory {
                     return Map.of();
                 }
             });
-            long quoteDeadlineMs = snapshotStartedMs + (leanSecurity ? 1_000L : 500L);
-            // X-Ray Sector must match heatmap SoT (SecurityDetails metadata). Lean quotes stay
-            // tight; lean sector wait is soft-bounded but long enough for the MD batch — 1s
-            // collapsed equities into Unknown while heatmap still painted IT/FS/Energy.
-            long sectorDeadlineMs = snapshotStartedMs + (leanSecurity ? 6_000L : 12_000L);
+            long quoteDeadlineMs = snapshotStartedMs + 450L;
+            long sectorDeadlineMs = snapshotStartedMs + (leanSecurity ? 650L : 1_500L);
             securityDetails = awaitMap(sdFut, sectorDeadlineMs, portfolioId, "security");
             marketData = awaitMap(mdFut, quoteDeadlineMs, portfolioId, "market");
-            if (securityDetails.isEmpty() && !symbols.isEmpty()) {
-                try {
-                    securityDetails = securityDetailsService.getSecurityDetails(symbols);
-                    log.info("Intel security blocking fallback portfolioId={} lean={} size={}",
-                            portfolioId, leanSecurity, securityDetails.size());
-                } catch (Exception e) {
-                    log.warn("Intel security blocking fallback failed portfolioId={} detail={}",
-                            portfolioId, e.getMessage());
-                }
-            }
         }
 
         List<String> mfIsins = equities.stream()
@@ -381,7 +415,8 @@ public class PortfolioIntelligenceSnapshotFactory {
             String industry = resolveIndustry(eq, sec, sym, priceSourceHint);
             String marketCap = resolveMarketCap(eq, sec);
 
-            // Class SoT: productClass wins for listed equity/ETF/MF; never trust producer debt on them.
+            // Class SoT: productClass wins for listed equity/ETF/MF; never trust producer
+            // debt on them.
             String product = HoldingInstrumentClassifier.productClass(
                     eq.getAssetClass(), sym, eq.getIsin(), priceSourceHint, holdingName);
             String fromProduct = HealthScoreEngine.fromProductClass(product);
@@ -422,14 +457,16 @@ public class PortfolioIntelligenceSnapshotFactory {
                     portfolioId, droppedNoPrice);
         }
 
-        long histTimeoutMs = historyTimeoutOverrideMs;
-        if (includeHistory && !leanSecurity) {
-            long remainMs = OVERVIEW_SNAPSHOT_BUDGET_MS - (System.currentTimeMillis() - snapshotStartedMs);
-            histTimeoutMs = Math.max(40L, Math.min(OVERVIEW_HIST_WAIT_MS, remainMs));
+        HistoryFields history = HistoryFields.empty();
+        if (includeHistory) {
+            long deadlineMs = snapshotStartedMs + Math.max(150L, histBudgetMs);
+            long remMs = Math.max(20L, deadlineMs - System.currentTimeMillis());
+            try {
+                history = histFut.get(remMs, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                history = HistoryFields.empty();
+            }
         }
-        HistoryFields history = includeHistory
-                ? loadHistoryMetrics(histKey, symbols, quantities, fetchHistoryIfMiss, histTimeoutMs)
-                : HistoryFields.empty();
         return finalizeSnapshot(
                 portfolioId,
                 holdings,
@@ -443,7 +480,9 @@ public class PortfolioIntelligenceSnapshotFactory {
     }
 
     /**
-     * Maps Option A non-equity lists into snapshot holdings using stored value/price.
+     * Maps Option A non-equity lists into snapshot holdings using stored
+     * value/price.
+     * 
      * @return count of rows skipped for missing price/value
      */
     private int appendAssetHoldings(
@@ -537,7 +576,9 @@ public class PortfolioIntelligenceSnapshotFactory {
             return HistoryFields.empty();
         }
 
-        var cached = historyCache.get(portfolioId);
+        var cached = historyCache != null
+                ? historyCache.get(portfolioId)
+                : java.util.Optional.<com.portfolio.model.analytics.intelligence.CachedIntelligenceHistory>empty();
         if (cached.isPresent()) {
             CachedIntelligenceHistory c = cached.get();
             log.debug("Intel hist cache hit portfolioId={} historyPoints={} beta={}",
@@ -571,7 +612,8 @@ public class PortfolioIntelligenceSnapshotFactory {
                     } else if (result.historyPoints == 0) {
                         log.info("Intel hist empty portfolioId={} reason=empty_after_fetch", portfolioId);
                     }
-                    if (result.historyPoints >= HealthScoreConstants.MIN_HISTORY_POINTS
+                    if (historyCache != null
+                            && result.historyPoints >= HealthScoreConstants.MIN_HISTORY_POINTS
                             && result.beta != null
                             && Double.isFinite(result.beta)
                             && portfolioId != null) {
@@ -597,7 +639,8 @@ public class PortfolioIntelligenceSnapshotFactory {
 
     /**
      * Soft-wait for hist without cancelling the shared in-flight future.
-     * Intel may return empty at 800ms while MD continues; stress joins the same future.
+     * Intel may return empty at 800ms while MD continues; stress joins the same
+     * future.
      */
     private HistoryFields awaitHistory(
             CompletableFuture<HistoryFields> work,
@@ -628,7 +671,9 @@ public class PortfolioIntelligenceSnapshotFactory {
         return historyTimeoutMs > 0 ? historyTimeoutMs : HISTORY_TIMEOUT_MS;
     }
 
-    /** Optional hook so stress L1 can drop sticky ASSUMED entries after hist warms. */
+    /**
+     * Optional hook so stress L1 can drop sticky ASSUMED entries after hist warms.
+     */
     private volatile java.util.function.Consumer<String> historyWarmedListener;
 
     public void setHistoryWarmedListener(java.util.function.Consumer<String> listener) {
@@ -650,7 +695,10 @@ public class PortfolioIntelligenceSnapshotFactory {
         return historyTimeoutStressMs > 0 ? historyTimeoutStressMs : HISTORY_TIMEOUT_STRESS_MS;
     }
 
-    /** Soft wait for cold stress (ASSUMED fail-open); in-flight hist still warms Redis. */
+    /**
+     * Soft wait for cold stress (ASSUMED fail-open); in-flight hist still warms
+     * Redis.
+     */
     public long getHistoryTimeoutStressSoftMs() {
         return historyTimeoutStressSoftMs > 0 ? historyTimeoutStressSoftMs : HISTORY_TIMEOUT_STRESS_SOFT_MS;
     }
@@ -712,8 +760,8 @@ public class PortfolioIntelligenceSnapshotFactory {
             return HistoryFields.empty();
         }
 
-        IntelligenceHistoryMetrics.Result metrics =
-                IntelligenceHistoryMetrics.compute(normalized, quantities, benchmarkKey);
+        IntelligenceHistoryMetrics.Result metrics = IntelligenceHistoryMetrics.compute(normalized, quantities,
+                benchmarkKey);
         if (metrics.historyPoints() == 0) {
             log.info("Intel hist empty reason=coverage_or_align benchmarkKey={}", benchmarkKey);
         } else if (metrics.beta() == null) {
@@ -1004,7 +1052,8 @@ public class PortfolioIntelligenceSnapshotFactory {
                 .filter(e -> e != null)
                 .map(e -> {
                     // A real ticker does not need a securities search. That search was a
-                    // per-overview 250ms miss and never corrected symbols that were already tickers.
+                    // per-overview 250ms miss and never corrected symbols that were already
+                    // tickers.
                     if (!needsPointSymbolLookup(e.getSymbol())) {
                         return null;
                     }
@@ -1040,7 +1089,8 @@ public class PortfolioIntelligenceSnapshotFactory {
             String isinKey = eq.getIsin() != null && !eq.getIsin().isBlank()
                     ? eq.getIsin().trim().toUpperCase()
                     : (TradingSymbolResolver.looksLikeIsin(eq.getSymbol())
-                            ? eq.getSymbol().trim().toUpperCase() : null);
+                            ? eq.getSymbol().trim().toUpperCase()
+                            : null);
             String resolved = isinKey != null ? byIsin.get(isinKey) : null;
             if ((resolved == null || resolved.isBlank())
                     && isins.isEmpty()
@@ -1146,8 +1196,8 @@ public class PortfolioIntelligenceSnapshotFactory {
                 return fromSec;
             }
         }
-        com.portfolio.model.reference.ListedEquitySectorCatalog.Profile catalog =
-                com.portfolio.model.reference.ListedEquitySectorCatalog.find(symbol, isin);
+        com.portfolio.model.reference.ListedEquitySectorCatalog.Profile catalog = com.portfolio.model.reference.ListedEquitySectorCatalog
+                .find(symbol, isin);
         if (catalog != null && usableMeta(catalog.sector()) != null) {
             return catalog.sector();
         }
@@ -1198,7 +1248,10 @@ public class PortfolioIntelligenceSnapshotFactory {
         return "Unknown";
     }
 
-    /** Blank, dash, or literal Unknown → treat as missing so security meta can enrich. */
+    /**
+     * Blank, dash, or literal Unknown → treat as missing so security meta can
+     * enrich.
+     */
     static String usableMeta(String raw) {
         if (raw == null) {
             return null;
@@ -1222,7 +1275,10 @@ public class PortfolioIntelligenceSnapshotFactory {
         return null;
     }
 
-    /** Join name fields so ETF/BEES tokens on either side are visible to productClass. */
+    /**
+     * Join name fields so ETF/BEES tokens on either side are visible to
+     * productClass.
+     */
     private static String joinForClassify(String a, String b) {
         String left = a != null ? a.trim() : "";
         String right = b != null ? b.trim() : "";
