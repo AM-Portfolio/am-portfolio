@@ -6,9 +6,14 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -47,6 +52,13 @@ public class PortfolioSectorRedisService {
 
     @Nullable
     private final RedisTemplate<String, Object> redisTemplate;
+
+    @Autowired(required = false)
+    @Qualifier("taskExecutor")
+    @Nullable
+    private Executor taskExecutor;
+
+    private volatile Executor fallbackExecutor;
 
     private static final int REDIS_CHUNK_SIZE = 500;
     private static final long L1_TTL_MS = Duration.ofHours(6).toMillis();
@@ -132,6 +144,10 @@ public class PortfolioSectorRedisService {
         if (!redisEnabled || redisTemplate == null || valid.isEmpty()) {
             return;
         }
+        resolveExecutor().execute(() -> writeRedisBatches(valid));
+    }
+
+    private void writeRedisBatches(List<Map.Entry<String, SectorMeta>> valid) {
         long ttlSeconds = Duration.ofHours(ttlHours > 0 ? ttlHours : 72).getSeconds();
         RedisSerializer<String> keySer = (RedisSerializer<String>) redisTemplate.getKeySerializer();
         RedisSerializer<Object> valSer = (RedisSerializer<Object>) redisTemplate.getValueSerializer();
@@ -161,6 +177,36 @@ public class PortfolioSectorRedisService {
                 log.warn("Sector redis pipeline write failed (chunk={}): {}", chunk.size(), ex.getMessage());
             }
         }
+    }
+
+    private Executor resolveExecutor() {
+        if (taskExecutor != null) {
+            return taskExecutor;
+        }
+        Executor exec = fallbackExecutor;
+        if (exec == null) {
+            synchronized (this) {
+                exec = fallbackExecutor;
+                if (exec == null) {
+                    ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                            1,
+                            2,
+                            60L,
+                            TimeUnit.SECONDS,
+                            new ArrayBlockingQueue<>(64),
+                            r -> {
+                                Thread t = new Thread(r, "sector-redis-writer");
+                                t.setDaemon(true);
+                                return t;
+                            },
+                            new ThreadPoolExecutor.DiscardOldestPolicy());
+                    pool.allowCoreThreadTimeOut(true);
+                    exec = pool;
+                    fallbackExecutor = exec;
+                }
+            }
+        }
+        return exec;
     }
 
     private static SectorMeta fromMap(String symbol, Map<?, ?> map) {

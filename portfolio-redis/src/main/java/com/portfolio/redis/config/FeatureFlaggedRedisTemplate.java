@@ -1,9 +1,11 @@
 package com.portfolio.redis.config;
 
 import com.am.libraries.featureflag.service.GrowthBookService;
+import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.ZSetOperations;
@@ -35,8 +37,8 @@ public class FeatureFlaggedRedisTemplate<K, V> extends RedisTemplate<K, V> {
         this.growthBookService = growthBookService;
     }
 
-    private boolean isRedisEnabled() {
-        return RedisTemplateFlagSupport.isEnabled(growthBookService, lastState);
+    private boolean isRedisAvailable() {
+        return RedisTemplateFlagSupport.isAvailable(growthBookService, lastState);
     }
 
     @Override
@@ -75,41 +77,70 @@ public class FeatureFlaggedRedisTemplate<K, V> extends RedisTemplate<K, V> {
 
     @Override
     public Set<K> keys(K pattern) {
-        return isRedisEnabled() ? super.keys(pattern) : Collections.emptySet();
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(() -> super.keys(pattern), Collections::emptySet)
+                : Collections.emptySet();
     }
 
     @Override
     public Boolean hasKey(K key) {
-        return isRedisEnabled() ? super.hasKey(key) : Boolean.FALSE;
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(() -> super.hasKey(key), () -> Boolean.FALSE)
+                : Boolean.FALSE;
     }
 
     @Override
     public Boolean delete(K key) {
-        return isRedisEnabled() ? super.delete(key) : RedisTemplateFlagSupport.releaseLocalLock(key);
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.delete(key), () -> RedisTemplateFlagSupport.releaseLocalLock(key))
+                : RedisTemplateFlagSupport.releaseLocalLock(key);
     }
 
     @Override
     public Long delete(Collection<K> keys) {
-        return isRedisEnabled() ? super.delete(keys) : RedisTemplateFlagSupport.releaseLocalLocks(keys);
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.delete(keys), () -> RedisTemplateFlagSupport.releaseLocalLocks(keys))
+                : RedisTemplateFlagSupport.releaseLocalLocks(keys);
     }
 
     @Override
     public Boolean expire(K key, long timeout, TimeUnit unit) {
-        return isRedisEnabled() ? super.expire(key, timeout, unit) : Boolean.FALSE;
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.expire(key, timeout, unit), () -> Boolean.FALSE)
+                : Boolean.FALSE;
     }
 
     @Override
     public <T> T execute(RedisScript<T> script, List<K> keys, Object... args) {
-        return isRedisEnabled() ? super.execute(script, keys, args) : null;
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(() -> super.execute(script, keys, args), () -> null)
+                : null;
     }
 
     @Override
     public List<Object> executePipelined(RedisCallback<?> action) {
-        return isRedisEnabled() ? super.executePipelined(action) : Collections.emptyList();
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.executePipelined(action), Collections::emptyList)
+                : Collections.emptyList();
     }
 
     @Override
     public List<Object> executePipelined(RedisCallback<?> action, RedisSerializer<?> resultSerializer) {
-        return isRedisEnabled() ? super.executePipelined(action, resultSerializer) : Collections.emptyList();
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.executePipelined(action, resultSerializer), Collections::emptyList)
+                : Collections.emptyList();
+    }
+
+    @Override
+    public Cursor<K> scan(ScanOptions options) {
+        return isRedisAvailable()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.scan(options), RedisTemplateFlagSupport::emptyCursor)
+                : RedisTemplateFlagSupport.emptyCursor();
     }
 }
