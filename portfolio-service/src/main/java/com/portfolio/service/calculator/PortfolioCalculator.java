@@ -172,13 +172,16 @@ public class PortfolioCalculator {
         final Map<String, com.portfolio.marketdata.model.BatchSearchResponse.SecurityMatch> finalMarketCapMap = finalMarketCapMapTemp;
         final Map<String, StockPriceDocument> batchMongoPrices = loadBatchMongoPrices(equityHoldings);
         final Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors = loadBatchSectors(equityHoldings);
+        final Map<String, PortfolioSectorRedisService.SectorMeta> sectorWrites = new java.util.LinkedHashMap<>();
 
-        return equityHoldings.stream()
+        List<EquityHoldings> result = equityHoldings.stream()
                 .map(holding -> enrichHolding(
                         holding, finalApiDataForEnrich, finalMarketCapMap, cachedMarketCap, finalMfMarks,
-                        batchMongoPrices, batchSectors))
+                        batchMongoPrices, batchSectors, sectorWrites))
                 .map(this::applySchemeMfDisplayLabels)
                 .collect(Collectors.toList());
+        flushSectorWrites(sectorWrites);
+        return result;
     }
 
     /**
@@ -196,12 +199,26 @@ public class PortfolioCalculator {
         final Map<String, MutualFundNavMark> finalMfMarks = quotesAndMf.mfMarks();
         final Map<String, StockPriceDocument> batchMongoPrices = loadBatchMongoPrices(equityHoldings);
         final Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors = loadBatchSectors(equityHoldings);
-        return equityHoldings.stream()
+        final Map<String, PortfolioSectorRedisService.SectorMeta> sectorWrites = new java.util.LinkedHashMap<>();
+        List<EquityHoldings> result = equityHoldings.stream()
                 .map(holding -> enrichHolding(
                         holding, finalApiData, Map.of(), Map.of(), finalMfMarks,
-                        batchMongoPrices, batchSectors))
+                        batchMongoPrices, batchSectors, sectorWrites))
                 .map(this::applySchemeMfDisplayLabels)
                 .collect(Collectors.toList());
+        flushSectorWrites(sectorWrites);
+        return result;
+    }
+
+    private void flushSectorWrites(Map<String, PortfolioSectorRedisService.SectorMeta> sectorWrites) {
+        if (portfolioSectorRedisService == null || sectorWrites.isEmpty()) {
+            return;
+        }
+        try {
+            portfolioSectorRedisService.putAll(sectorWrites);
+        } catch (Exception e) {
+            log.debug("[Holdings] batch sector redis write failed: {}", e.getMessage());
+        }
     }
 
     private record QuotesAndMf(Map<String, MarketData> apiData, Map<String, MutualFundNavMark> mfMarks) {
@@ -421,7 +438,8 @@ public class PortfolioCalculator {
             Map<String, MarketCapDocument> cachedMarketCap,
             Map<String, MutualFundNavMark> mfMarks,
             Map<String, StockPriceDocument> batchMongoPrices,
-            Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors) {
+            Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors,
+            Map<String, PortfolioSectorRedisService.SectorMeta> sectorWrites) {
 
         String symbol = holding.getSymbol();
         if (symbol == null)
@@ -702,21 +720,17 @@ public class PortfolioCalculator {
 
         if (portfolioSectorRedisService != null
                 && !HoldingInstrumentClassifier.isMissingSector(holding.getSector())) {
-            try {
-                portfolioSectorRedisService.putAll(Map.of(
-                        symbol,
-                        new PortfolioSectorRedisService.SectorMeta(
-                                symbol,
-                                holding.getSector(),
-                                holding.getIndustry(),
-                                holding.getMarketCapCategory() != null
-                                        ? holding.getMarketCapCategory()
-                                        : holding.getMarketCap(),
-                                holding.getMarketCapValue(),
-                                holding.getName())));
-            } catch (Exception e) {
-                log.debug("[Holdings] sector redis write failed for {}: {}", symbol, e.getMessage());
-            }
+            sectorWrites.put(
+                    symbol,
+                    new PortfolioSectorRedisService.SectorMeta(
+                            symbol,
+                            holding.getSector(),
+                            holding.getIndustry(),
+                            holding.getMarketCapCategory() != null
+                                    ? holding.getMarketCapCategory()
+                                    : holding.getMarketCap(),
+                            holding.getMarketCapValue(),
+                            holding.getName()));
         }
 
         return holding;
