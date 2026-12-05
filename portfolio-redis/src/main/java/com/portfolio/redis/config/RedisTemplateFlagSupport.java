@@ -8,21 +8,34 @@ import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.ZSetOperations;
 
 import java.lang.reflect.Proxy;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Shared GrowthBook {@code redis-enabled} gate and dynamic proxy helpers for Redis templates.
- * When disabled, all value/hash/zset/set/key operations return safe empty defaults without I/O.
+ * When disabled, all value/hash/zset/set/key operations return safe empty defaults without I/O,
+ * and {@code setIfAbsent}/{@code delete} coordinate via an in-process lock map.
  */
 @Slf4j
 final class RedisTemplateFlagSupport {
 
     static final String FLAG_KEY = "redis-enabled";
+
+    private record LocalLockEntry(Object owner, long expiresAtMs) {
+        boolean isExpired(long nowMs) {
+            return nowMs >= expiresAtMs;
+        }
+    }
+
+    private static final ConcurrentHashMap<Object, LocalLockEntry> LOCAL_LOCKS = new ConcurrentHashMap<>();
 
     private RedisTemplateFlagSupport() {}
 
@@ -51,6 +64,9 @@ final class RedisTemplateFlagSupport {
                 new Class<?>[]{iface},
                 (proxy, method, args) -> {
                     if (!isEnabled(growthBookService, lastState)) {
+                        if (iface == ValueOperations.class) {
+                            return handleDisabledValueOp(method.getName(), args, method.getReturnType());
+                        }
                         return defaultReturn(method.getName(), args, method.getReturnType());
                     }
                     try {
@@ -79,10 +95,6 @@ final class RedisTemplateFlagSupport {
             return Collections.emptyMap();
         }
         if (returnType == Boolean.class || returnType == boolean.class) {
-            // setIfAbsent acts like lock acquired when Redis is disabled (local single-pod behavior)
-            if ("setIfAbsent".equals(methodName)) {
-                return true;
-            }
             return false;
         }
         if (returnType == Long.class || returnType == long.class) {
@@ -92,6 +104,83 @@ final class RedisTemplateFlagSupport {
             return null;
         }
         return null;
+    }
+
+    private static Object handleDisabledValueOp(String methodName, Object[] args, Class<?> returnType) {
+        if ("setIfAbsent".equals(methodName) && args != null && args.length >= 2 && args[0] != null) {
+            return tryAcquireLocalLock(args);
+        }
+        if ("get".equals(methodName) && args != null && args.length == 1 && args[0] != null) {
+            LocalLockEntry entry = LOCAL_LOCKS.get(args[0]);
+            if (entry == null) {
+                return null;
+            }
+            if (entry.isExpired(System.currentTimeMillis())) {
+                LOCAL_LOCKS.remove(args[0], entry);
+                return null;
+            }
+            return entry.owner();
+        }
+        return defaultReturn(methodName, args, returnType);
+    }
+
+    private static boolean tryAcquireLocalLock(Object[] args) {
+        Object key = args[0];
+        Object value = args[1];
+        long now = System.currentTimeMillis();
+        long expiresAtMs = Long.MAX_VALUE;
+        if (args.length == 3 && args[2] instanceof Duration d) {
+            long ttlMs = Math.max(0L, d.toMillis());
+            expiresAtMs = ttlMs == 0L ? now : now + ttlMs;
+        } else if (args.length == 4 && args[2] instanceof Long t && args[3] instanceof TimeUnit unit) {
+            long ttlMs = Math.max(0L, unit.toMillis(t));
+            expiresAtMs = ttlMs == 0L ? now : now + ttlMs;
+        }
+        final long finalExpires = expiresAtMs;
+        boolean[] acquired = {false};
+        LOCAL_LOCKS.compute(key, (k, existing) -> {
+            if (existing == null || existing.isExpired(now)) {
+                acquired[0] = true;
+                return new LocalLockEntry(value, finalExpires);
+            }
+            return existing;
+        });
+        return acquired[0];
+    }
+
+    static boolean releaseLocalLock(Object key) {
+        if (key == null) {
+            return false;
+        }
+        return LOCAL_LOCKS.remove(key) != null;
+    }
+
+    static long releaseLocalLocks(Collection<?> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return 0L;
+        }
+        long removed = 0L;
+        for (Object key : keys) {
+            if (key != null && LOCAL_LOCKS.remove(key) != null) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    static boolean releaseLocalLockIfOwner(Object key, Object expectedOwner) {
+        if (key == null) {
+            return false;
+        }
+        boolean[] removed = {false};
+        LOCAL_LOCKS.computeIfPresent(key, (k, existing) -> {
+            if (Objects.equals(existing.owner(), expectedOwner)) {
+                removed[0] = true;
+                return null;
+            }
+            return existing;
+        });
+        return removed[0];
     }
 
     static <K, V> ValueOperations<K, V> wrapValueOps(

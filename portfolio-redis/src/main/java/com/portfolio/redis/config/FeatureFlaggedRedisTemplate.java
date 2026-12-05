@@ -85,12 +85,12 @@ public class FeatureFlaggedRedisTemplate<K, V> extends RedisTemplate<K, V> {
 
     @Override
     public Boolean delete(K key) {
-        return isRedisEnabled() ? super.delete(key) : Boolean.FALSE;
+        return isRedisEnabled() ? super.delete(key) : RedisTemplateFlagSupport.releaseLocalLock(key);
     }
 
     @Override
     public Long delete(Collection<K> keys) {
-        return isRedisEnabled() ? super.delete(keys) : 0L;
+        return isRedisEnabled() ? super.delete(keys) : RedisTemplateFlagSupport.releaseLocalLocks(keys);
     }
 
     @Override

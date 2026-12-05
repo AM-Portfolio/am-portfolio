@@ -16,7 +16,6 @@ import com.portfolio.model.analytics.intelligence.StressRequest;
 import com.portfolio.model.analytics.intelligence.StressResponse;
 import com.portfolio.model.analytics.intelligence.WhatIfRequest;
 import com.portfolio.model.analytics.intelligence.WhatIfResponse;
-import com.portfolio.model.analytics.intelligence.XRayDto;
 import com.portfolio.model.analytics.lookthrough.HeatmapLookthroughResponse;
 import com.portfolio.model.analytics.request.AdvancedAnalyticsRequest;
 import com.portfolio.model.analytics.request.CoreIdentifiers;
@@ -24,7 +23,6 @@ import com.portfolio.model.analytics.request.FeatureToggles;
 import com.portfolio.model.analytics.response.AdvancedAnalyticsResponse;
 import com.portfolio.model.TimeInterval;
 import com.portfolio.model.portfolio.v1.PortfolioSummaryV1;
-import com.portfolio.redis.service.PortfolioIntelligenceRedisService;
 import com.portfolio.service.PortfolioDashboardService;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -56,8 +54,6 @@ public class PortfolioAnalyticsController {
     private final PortfolioOwnerAssert portfolioOwnerAssert;
     private final PortfolioIntelligenceService portfolioIntelligenceService;
     private final AggregatePortfolioLoader aggregatePortfolioLoader;
-    @org.springframework.lang.Nullable
-    private final PortfolioIntelligenceRedisService portfolioIntelligenceRedisService;
     private final HeatmapLookthroughService heatmapLookthroughService;
 
     // ── All-Portfolios aggregate (literal paths; before /{portfolioId}/**) ──
@@ -126,110 +122,11 @@ public class PortfolioAnalyticsController {
             @RequestParam(required = false) String persona,
             @RequestParam(required = false) Double nav) {
         String userId = UserContext.getUserIdOrThrow();
-        String cacheKey = AggregatePortfolioKeys.cacheKey(userId)
-                + (persona == null || persona.isBlank() ? "" : ":" + persona.trim());
-        // Skip Mongo merge when Overview intel is already warm in Redis.
-        var cached = portfolioIntelligenceRedisService != null
-                ? portfolioIntelligenceRedisService.get(cacheKey)
-                : java.util.Optional.<PortfolioIntelligenceResponse>empty();
-        PortfolioIntelligenceResponse intel;
-        if (cached.isPresent() && isUsableIntelCache(cached.get())) {
-            log.debug("REST request for intelligence on ALL portfolios user={} cache=hit", userId);
-            PortfolioIntelligenceResponse hit = cached.get();
-            if (hit.getXray() == null || hit.getXray().getPortfolioWeights() == null
-                    || hit.getXray().getPortfolioWeights().isEmpty()) {
-                intel = portfolioIntelligenceService.withAggregatePortfolioWeights(userId, persona, hit);
-            } else {
-                intel = hit;
-            }
-            return ResponseEntity.ok(alignXrayNavToValue(intel, nav != null && nav > 0 ? nav : 0));
-        }
-        java.util.concurrent.CompletableFuture<PortfolioSummaryV1> overviewFuture = (nav == null || nav <= 0)
-                ? java.util.concurrent.CompletableFuture.supplyAsync(
-                        () -> portfolioDashboardService.overviewPortfolio(userId, TimeInterval.ONE_DAY, persona))
-                : null;
-        PortfolioModelV1 merged = (persona == null || persona.isBlank())
-                ? aggregatePortfolioLoader.loadMerged(userId)
-                : aggregatePortfolioLoader.loadMerged(userId, persona);
-        log.debug("REST request for intelligence on ALL portfolios user={} cache=miss", userId);
-        intel = portfolioIntelligenceService.withAggregatePortfolioWeights(
-                userId, persona, portfolioIntelligenceService.intelligence(cacheKey, merged));
-        if (portfolioIntelligenceRedisService != null && isUsableIntelCache(intel)) {
-            portfolioIntelligenceRedisService.put(cacheKey, intel);
-        }
-        return ResponseEntity.ok(alignIntelNav(
-                intel,
+        return ResponseEntity.ok(portfolioIntelligenceService.resolveAllIntelligence(
+                userId,
+                persona,
                 nav,
-                overviewFuture != null
-                        ? overviewFuture::join
-                        : () -> portfolioDashboardService.overviewPortfolio(userId, TimeInterval.ONE_DAY, persona)));
-    }
-
-    /**
-     * Empty / zero-NAV poison must not stick as a warm hit (confidence alone was
-     * keeping 0 NAV).
-     */
-    private static boolean isUsableIntelCache(
-            com.portfolio.model.analytics.intelligence.PortfolioIntelligenceResponse cached) {
-        if (cached == null) {
-            return false;
-        }
-        var xray = cached.getXray();
-        return xray != null && xray.getTotalValue() != null && xray.getTotalValue() > 0;
-    }
-
-    /**
-     * Summary KPIs are SoT; pin X-Ray headline NAV to the sticky overview window.
-     */
-    private static PortfolioIntelligenceResponse alignXrayNavToSummary(
-            PortfolioIntelligenceResponse intel, PortfolioSummaryV1 summary) {
-        if (intel == null || summary == null || summary.getCurrentValue() == null
-                || summary.getCurrentValue() <= 0) {
-            return intel;
-        }
-        return alignXrayNavToValue(intel, summary.getCurrentValue());
-    }
-
-    private static PortfolioIntelligenceResponse alignXrayNavToValue(
-            PortfolioIntelligenceResponse intel, double nav) {
-        if (intel == null || nav <= 0) {
-            return intel;
-        }
-        XRayDto xray = intel.getXray();
-        if (xray == null) {
-            xray = XRayDto.builder().build();
-            intel.setXray(xray);
-        }
-        xray.setTotalValue(nav);
-        return intel;
-    }
-
-    /**
-     * Prefer client NAV (already painted KPI) over a second live overview call.
-     * Overview fallback is soft-bounded — dig verify showed it can hang for tens of
-     * seconds on some books; never block intelligence behind that.
-     */
-    private PortfolioIntelligenceResponse alignIntelNav(
-            PortfolioIntelligenceResponse intel,
-            Double clientNav,
-            java.util.function.Supplier<PortfolioSummaryV1> overviewSupplier) {
-        if (clientNav != null && clientNav > 0) {
-            return alignXrayNavToValue(intel, clientNav);
-        }
-        try {
-            PortfolioSummaryV1 summary = java.util.concurrent.CompletableFuture
-                    .supplyAsync(overviewSupplier)
-                    .orTimeout(350, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .exceptionally(ex -> {
-                        log.warn("Intel NAV overview fallback soft-timeout: {}", ex.getMessage());
-                        return null;
-                    })
-                    .join();
-            return alignXrayNavToSummary(intel, summary);
-        } catch (Exception e) {
-            log.warn("Intel NAV align skipped overview fallback: {}", e.getMessage());
-            return intel;
-        }
+                () -> portfolioDashboardService.overviewPortfolio(userId, TimeInterval.ONE_DAY, persona)));
     }
 
     @Operation(summary = "All-portfolios stress", operationId = "runAllPortfoliosStress")
@@ -354,26 +251,12 @@ public class PortfolioAnalyticsController {
         var portfolio = portfolioOwnerAssert.requireOwner(portfolioId);
         log.info("REST request for intelligence on portfolio: {}", portfolioId);
         String userId = UserContext.getUserIdOrThrow();
-        var cachedBook = portfolioIntelligenceRedisService != null
-                ? portfolioIntelligenceRedisService.get(portfolioId)
-                : java.util.Optional.<PortfolioIntelligenceResponse>empty();
-        if (cachedBook.isPresent() && isUsableIntelCache(cachedBook.get())) {
-            PortfolioIntelligenceResponse intel = portfolioIntelligenceService.withSingleBookPortfolioWeights(
-                    portfolio, portfolioId, cachedBook.get());
-            return ResponseEntity.ok(alignXrayNavToValue(intel, nav != null && nav > 0 ? nav : 0));
-        }
-        java.util.concurrent.CompletableFuture<PortfolioSummaryV1> overviewFuture = (nav == null || nav <= 0)
-                ? java.util.concurrent.CompletableFuture.supplyAsync(
-                        () -> portfolioDashboardService.overviewPortfolio(userId, portfolioId, TimeInterval.ONE_DAY))
-                : null;
-        PortfolioIntelligenceResponse intel = portfolioIntelligenceService.intelligence(portfolioId, portfolio);
-        intel = portfolioIntelligenceService.withSingleBookPortfolioWeights(portfolio, portfolioId, intel);
-        return ResponseEntity.ok(alignIntelNav(
-                intel,
+        return ResponseEntity.ok(portfolioIntelligenceService.resolvePortfolioIntelligence(
+                portfolio,
+                portfolioId,
+                userId,
                 nav,
-                overviewFuture != null
-                        ? overviewFuture::join
-                        : () -> portfolioDashboardService.overviewPortfolio(userId, portfolioId, TimeInterval.ONE_DAY)));
+                () -> portfolioDashboardService.overviewPortfolio(userId, portfolioId, TimeInterval.ONE_DAY)));
     }
 
     @Operation(summary = "Intelligence typeahead suggest", description = "Context-aware suggestions: STRESS_SECTOR | WHAT_IF_SYMBOL | WHAT_IF_SECTOR | CLASS_ADD_NAME", operationId = "suggestPortfolioIntelligence")

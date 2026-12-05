@@ -220,8 +220,9 @@ public class StockPriceUpdateConsumerService {
 
             if (!latestBySymbol.isEmpty()) {
                 List<StockPriceDocument> docs = new java.util.ArrayList<>(latestBySymbol.values());
-                stockPriceMongoService.saveAll(docs);
+                // Refresh Redis and L1 caches before Mongo write so transient DB timeouts never stall live/last prices.
                 boolean redisOk = cacheTicksInRedis(docs);
+                stockPriceMongoService.saveAll(docs);
 
                 if (isMarketHours()) {
                     final List<StockPriceDocument> snapshot = List.copyOf(docs);

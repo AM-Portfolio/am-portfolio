@@ -84,12 +84,12 @@ public class FeatureFlaggedStringRedisTemplate extends StringRedisTemplate {
 
     @Override
     public Boolean delete(String key) {
-        return enabled() ? super.delete(key) : Boolean.FALSE;
+        return enabled() ? super.delete(key) : RedisTemplateFlagSupport.releaseLocalLock(key);
     }
 
     @Override
     public Long delete(Collection<String> keys) {
-        return enabled() ? super.delete(keys) : 0L;
+        return enabled() ? super.delete(keys) : RedisTemplateFlagSupport.releaseLocalLocks(keys);
     }
 
     @Override
@@ -99,7 +99,17 @@ public class FeatureFlaggedStringRedisTemplate extends StringRedisTemplate {
 
     @Override
     public <T> T execute(RedisScript<T> script, List<String> keys, Object... args) {
-        return enabled() ? super.execute(script, keys, args) : null;
+        if (enabled()) {
+            return super.execute(script, keys, args);
+        }
+        if (script != null && keys != null && keys.size() == 1 && args != null && args.length == 1
+                && script.getScriptAsString().contains("del")) {
+            long removed = RedisTemplateFlagSupport.releaseLocalLockIfOwner(keys.get(0), args[0]) ? 1L : 0L;
+            if (script.getResultType() == Long.class) {
+                return script.getResultType().cast(removed);
+            }
+        }
+        return null;
     }
 
     @Override

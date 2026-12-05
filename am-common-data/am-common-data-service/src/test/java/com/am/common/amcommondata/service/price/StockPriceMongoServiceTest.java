@@ -73,4 +73,15 @@ class StockPriceMongoServiceTest {
         assertThrows(IllegalStateException.class, () -> service.saveAll(
                 List.of(StockPriceDocument.builder().symbol("TCS").lastPrice(1.0).build())));
     }
+
+    @Test
+    void transientMongoTimeout_isRetriedAndSucceeds() {
+        when(bulkOps.execute())
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("Read timed out"))
+                .thenReturn(null);
+
+        service.saveAll(List.of(StockPriceDocument.builder().symbol("TCS").lastPrice(2546.0).build()));
+
+        verify(bulkOps, org.mockito.Mockito.times(2)).execute();
+    }
 }

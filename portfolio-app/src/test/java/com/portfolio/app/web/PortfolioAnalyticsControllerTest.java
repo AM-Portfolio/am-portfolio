@@ -78,32 +78,10 @@ class PortfolioAnalyticsControllerTest {
     }
 
     @Test
-    void allIntelligence_redisHit_skipsMerge() throws Exception {
+    void allIntelligence_delegatesToIntelligenceService() throws Exception {
         String owner = "caller-user";
         UserContext.setUserId(owner);
-        String cacheKey = "user:" + owner + ":all";
-        when(portfolioIntelligenceRedisService.get(cacheKey))
-                .thenReturn(java.util.Optional.of(
-                        PortfolioIntelligenceResponse.builder().portfolioId("ALL").build()));
-
-        mockMvc.perform(post("/v1/analytics/portfolio/all/intelligence")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{}"))
-                .andExpect(status().isOk());
-
-        verify(aggregatePortfolioLoader, never()).loadMerged(anyString());
-        verify(portfolioIntelligenceService, never()).intelligence(anyString(), any());
-    }
-
-    @Test
-    void allIntelligence_redisMiss_loadsMerge() throws Exception {
-        String owner = "caller-user";
-        UserContext.setUserId(owner);
-        String cacheKey = "user:" + owner + ":all";
-        PortfolioModelV1 merged = new PortfolioModelV1();
-        when(portfolioIntelligenceRedisService.get(cacheKey)).thenReturn(java.util.Optional.empty());
-        when(aggregatePortfolioLoader.loadMerged(owner)).thenReturn(merged);
-        when(portfolioIntelligenceService.intelligence(eq(cacheKey), eq(merged)))
+        when(portfolioIntelligenceService.resolveAllIntelligence(eq(owner), any(), any(), any()))
                 .thenReturn(PortfolioIntelligenceResponse.builder().portfolioId("ALL").build());
 
         mockMvc.perform(post("/v1/analytics/portfolio/all/intelligence")
@@ -111,8 +89,7 @@ class PortfolioAnalyticsControllerTest {
                         .content("{}"))
                 .andExpect(status().isOk());
 
-        verify(aggregatePortfolioLoader).loadMerged(owner);
-        verify(portfolioIntelligenceService).intelligence(eq(cacheKey), eq(merged));
+        verify(portfolioIntelligenceService).resolveAllIntelligence(eq(owner), any(), any(), any());
     }
 
     @Test
@@ -183,7 +160,8 @@ class PortfolioAnalyticsControllerTest {
                         .content("{}"))
                 .andExpect(status().isForbidden());
 
-        verify(portfolioIntelligenceService, never()).intelligence(anyString(), any());
+        verify(portfolioIntelligenceService, never()).resolvePortfolioIntelligence(
+                any(), anyString(), anyString(), any(), any());
     }
 
     @Test
@@ -196,7 +174,8 @@ class PortfolioAnalyticsControllerTest {
         portfolio.setId(portfolioId);
         portfolio.setOwner(owner);
         when(portfolioService.getPortfolioById(portfolioId)).thenReturn(portfolio);
-        when(portfolioIntelligenceService.intelligence(eq(portfolioId.toString()), any()))
+        when(portfolioIntelligenceService.resolvePortfolioIntelligence(
+                eq(portfolio), eq(portfolioId.toString()), eq(owner), any(), any()))
                 .thenReturn(PortfolioIntelligenceResponse.builder().portfolioId(portfolioId.toString()).build());
 
         mockMvc.perform(post("/v1/analytics/portfolio/{portfolioId}/intelligence", portfolioId)
@@ -204,7 +183,8 @@ class PortfolioAnalyticsControllerTest {
                         .content("{}"))
                 .andExpect(status().isOk());
 
-        verify(portfolioIntelligenceService).intelligence(eq(portfolioId.toString()), any());
+        verify(portfolioIntelligenceService).resolvePortfolioIntelligence(
+                eq(portfolio), eq(portfolioId.toString()), eq(owner), any(), any());
     }
 
     @Test
