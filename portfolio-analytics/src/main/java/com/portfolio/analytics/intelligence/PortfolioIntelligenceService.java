@@ -175,7 +175,7 @@ public class PortfolioIntelligenceService {
                     PortfolioIntelligenceSnapshot snapshot = buildSnapshot(portfolioId, ownedPortfolio, true, true, 0L,
                             true);
                     PortfolioIntelligenceResponse response = toIntelligenceResponse(snapshot);
-                    if (intelligenceRedisService != null) {
+                    if (intelligenceRedisService != null && isWarmEnoughToCache(snapshot, response)) {
                         intelligenceRedisService.put(portfolioId, response);
                     }
                     created.complete(response);
@@ -439,7 +439,7 @@ public class PortfolioIntelligenceService {
         return 0.55;
     }
 
-    /** Cache only when hist metrics are measured (confidence 0.9 path). */
+    /** Cache only when hist metrics are measured (confidence 0.9) and equities have sectors. */
     static boolean isWarmEnoughToCache(
             PortfolioIntelligenceSnapshot snapshot, PortfolioIntelligenceResponse response) {
         if (snapshot == null || response == null) {
@@ -449,7 +449,19 @@ public class PortfolioIntelligenceService {
             return false;
         }
         Double conf = response.getConfidence();
-        return conf != null && conf >= 0.9;
+        if (conf == null || conf < 0.9) {
+            return false;
+        }
+        if (snapshot.getHoldings() != null) {
+            for (PortfolioIntelligenceSnapshot.Holding h : snapshot.getHoldings()) {
+                if (h != null && HealthScoreEngine.ASSET_EQUITY.equals(h.getAssetClass())
+                        && (h.getSector() == null || h.getSector().isBlank()
+                                || "Unknown".equalsIgnoreCase(h.getSector().trim()))) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
@@ -575,12 +587,12 @@ public class PortfolioIntelligenceService {
             return intel;
         }
         try {
-            PortfolioSummaryV1 summary = overviewFuture.get(350, TimeUnit.MILLISECONDS);
+            PortfolioSummaryV1 summary = overviewFuture.get(2_000, TimeUnit.MILLISECONDS);
             return alignXrayNavToSummary(intel, summary);
         } catch (TimeoutException te) {
             overviewInFlight.remove(overviewKey, overviewFuture);
             overviewFuture.cancel(true);
-            log.warn("Intel NAV overview fallback timed out (>350ms); cancelled in-flight task");
+            log.warn("Intel NAV overview fallback timed out (>2000ms); cancelled in-flight task");
             return intel;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
