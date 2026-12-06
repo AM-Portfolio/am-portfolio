@@ -111,6 +111,10 @@ public class PortfolioIntelligenceSnapshotFactory {
     @org.springframework.lang.Nullable
     private com.portfolio.marketdata.service.SessionQuoteService sessionQuoteService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.lang.Nullable
+    private com.portfolio.redis.service.PortfolioSectorRedisService portfolioSectorRedisService;
+
     private final ConcurrentHashMap<String, CompletableFuture<HistoryFields>> historyInFlight = new ConcurrentHashMap<>();
 
     private String benchmarkSymbol() {
@@ -323,11 +327,13 @@ public class PortfolioIntelligenceSnapshotFactory {
                     return Map.of();
                 }
             });
-            long quoteDeadlineMs = snapshotStartedMs + 450L;
-            long sectorDeadlineMs = snapshotStartedMs + (leanSecurity ? 650L : 1_500L);
+            long quoteDeadlineMs = snapshotStartedMs + 2_500L;
+            long sectorDeadlineMs = snapshotStartedMs + 2_500L;
             securityDetails = awaitMap(sdFut, sectorDeadlineMs, portfolioId, "security");
             marketData = awaitMap(mdFut, quoteDeadlineMs, portfolioId, "market");
         }
+        Map<String, com.portfolio.redis.service.PortfolioSectorRedisService.SectorMeta> cachedSectors =
+                loadCachedSectors(symbols);
 
         List<String> mfIsins = equities.stream()
                 .filter(e -> e != null
@@ -411,9 +417,20 @@ public class PortfolioIntelligenceSnapshotFactory {
             }
             double value = price * eq.getQuantity();
             SecurityModel sec = securityDetails.get(sym);
+            com.portfolio.redis.service.PortfolioSectorRedisService.SectorMeta cached = cachedSectors.get(sym);
             String sector = resolveSector(eq, sec, sym, priceSourceHint);
+            if (usableMeta(sector) == null && cached != null) {
+                sector = usableMeta(cached.sector());
+            }
             String industry = resolveIndustry(eq, sec, sym, priceSourceHint);
+            if (usableMeta(industry) == null && cached != null) {
+                industry = usableMeta(cached.industry());
+            }
             String marketCap = resolveMarketCap(eq, sec);
+            if ("UNKNOWN".equals(marketCap) && cached != null
+                    && cached.marketCapType() != null && !cached.marketCapType().isBlank()) {
+                marketCap = cached.marketCapType();
+            }
 
             // Class SoT: productClass wins for listed equity/ETF/MF; never trust producer
             // debt on them.
@@ -1161,6 +1178,21 @@ public class PortfolioIntelligenceSnapshotFactory {
             return eq.getImportMarkPrice();
         }
         return 0.0;
+    }
+
+    private Map<String, com.portfolio.redis.service.PortfolioSectorRedisService.SectorMeta> loadCachedSectors(
+            List<String> symbols) {
+        if (portfolioSectorRedisService == null || symbols == null || symbols.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            Map<String, com.portfolio.redis.service.PortfolioSectorRedisService.SectorMeta> hits =
+                    portfolioSectorRedisService.getBySymbols(symbols);
+            return hits != null ? hits : Map.of();
+        } catch (Exception e) {
+            log.debug("Intel sector cache lookup failed: {}", e.getMessage());
+            return Map.of();
+        }
     }
 
     static String resolveSector(EquityModel eq, SecurityModel sec, String symbol, String priceSource) {
