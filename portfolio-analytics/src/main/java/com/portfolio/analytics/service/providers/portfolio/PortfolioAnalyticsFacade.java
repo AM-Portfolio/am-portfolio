@@ -272,10 +272,7 @@ public class PortfolioAnalyticsFacade {
                 PortfolioHeatmapProvider.applyIsinBookKeys(portfolio);
                 request.setPrefetchedPortfolio(portfolio);
                 if (portfolio.getEquityModels() != null && !portfolio.getEquityModels().isEmpty()) {
-                    List<String> symbols = portfolio.getEquityModels().stream()
-                            .map(EquityModel::getSymbol)
-                            .filter(s -> s != null && !s.isEmpty())
-                            .collect(Collectors.toList());
+                    List<String> symbols = quoteableSymbols(portfolio.getEquityModels());
 
                     boolean mfScope = "MUTUAL_FUND".equalsIgnoreCase(assetScope) || "MF".equalsIgnoreCase(assetScope);
                     // MF mosaic prices come from MutualFundNavService, not equity LTP/hist.
@@ -369,7 +366,7 @@ public class PortfolioAnalyticsFacade {
                     if (securityFuture != null) {
                         try {
                             Map<String, com.am.common.amcommondata.model.security.SecurityModel> prefetchedSecurities = securityFuture
-                                    .get(900, java.util.concurrent.TimeUnit.MILLISECONDS);
+                                    .get(1_500, java.util.concurrent.TimeUnit.MILLISECONDS);
                             if (prefetchedSecurities != null && !prefetchedSecurities.isEmpty()) {
                                 request.setPrefetchedSecurityDetails(prefetchedSecurities);
                             }
@@ -422,10 +419,10 @@ public class PortfolioAnalyticsFacade {
         try {
             if (!allFutures.isEmpty()) {
                 CompletableFuture.allOf(allFutures.toArray(new CompletableFuture[0]))
-                        .get(2400, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        .get(3_500, java.util.concurrent.TimeUnit.MILLISECONDS);
             }
         } catch (java.util.concurrent.TimeoutException e) {
-            log.warn("[AdvancedAnalytics] Partial timeout after 2.4s — returning completed components only");
+            log.warn("[AdvancedAnalytics] Partial timeout after 3.5s — returning completed components only");
         } catch (Exception e) {
             log.error("[AdvancedAnalytics] Error joining futures", e);
         }
@@ -634,6 +631,20 @@ public class PortfolioAnalyticsFacade {
         }
 
         return finalResponse;
+    }
+
+    /** Exclude scheme MF ISINs whose prices come from MutualFundNavService, not equity quotes. */
+    static List<String> quoteableSymbols(List<EquityModel> equities) {
+        if (equities == null || equities.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return equities.stream()
+                .filter(eq -> eq != null && eq.getSymbol() != null && !eq.getSymbol().isEmpty())
+                .filter(eq -> !com.portfolio.model.portfolio.HoldingInstrumentClassifier.quarantineEquityLtp(
+                        eq.getAssetClass(), eq.getSymbol(), eq.getIsin(), eq.getName()))
+                .map(EquityModel::getSymbol)
+                .distinct()
+                .collect(Collectors.toList());
     }
 
     private static Map<String, MarketData> normalizePrefetch(Map<String, MarketData> prefetched) {
