@@ -2,6 +2,7 @@ package com.portfolio.redis.config;
 
 import com.am.libraries.featureflag.service.GrowthBookService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.ValueOperations;
@@ -18,6 +19,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Shared GrowthBook {@code redis-enabled} gate and dynamic proxy helpers for Redis templates.
@@ -36,8 +38,27 @@ final class RedisTemplateFlagSupport {
     }
 
     private static final ConcurrentHashMap<Object, LocalLockEntry> LOCAL_LOCKS = new ConcurrentHashMap<>();
+    static final RedisAvailabilityGuard CIRCUIT = new RedisAvailabilityGuard();
 
     private RedisTemplateFlagSupport() {}
+
+    static boolean isAvailable(GrowthBookService growthBookService, AtomicReference<Boolean> lastState) {
+        return isEnabled(growthBookService, lastState) && CIRCUIT.allowCall();
+    }
+
+    static <T> T executeWithCircuit(Supplier<T> call, Supplier<T> fallback) {
+        try {
+            T result = call.get();
+            CIRCUIT.onSuccess();
+            return result;
+        } catch (Throwable t) {
+            CIRCUIT.onFailure(t);
+            if (RedisAvailabilityGuard.isTransientRedisFailure(t)) {
+                return fallback.get();
+            }
+            throw t;
+        }
+    }
 
     static boolean isEnabled(GrowthBookService growthBookService, AtomicReference<Boolean> lastState) {
         boolean enabled = growthBookService == null || growthBookService.isOn(FLAG_KEY);
@@ -63,17 +84,42 @@ final class RedisTemplateFlagSupport {
                 iface.getClassLoader(),
                 new Class<?>[]{iface},
                 (proxy, method, args) -> {
-                    if (!isEnabled(growthBookService, lastState)) {
-                        if (iface == ValueOperations.class) {
-                            return handleDisabledValueOp(method.getName(), args, method.getReturnType());
-                        }
-                        return defaultReturn(method.getName(), args, method.getReturnType());
+                    if (!isAvailable(growthBookService, lastState)) {
+                        return disabledResult(iface, method.getName(), args, method.getReturnType());
                     }
                     try {
-                        return method.invoke(delegate, args);
+                        Object result = method.invoke(delegate, args);
+                        CIRCUIT.onSuccess();
+                        return result;
                     } catch (java.lang.reflect.InvocationTargetException ite) {
-                        throw ite.getCause() != null ? ite.getCause() : ite;
+                        Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
+                        CIRCUIT.onFailure(cause);
+                        if (RedisAvailabilityGuard.isTransientRedisFailure(cause)) {
+                            return disabledResult(iface, method.getName(), args, method.getReturnType());
+                        }
+                        throw cause;
                     }
+                });
+    }
+
+    private static Object disabledResult(Class<?> iface, String methodName, Object[] args, Class<?> returnType) {
+        if (iface == ValueOperations.class) {
+            return handleDisabledValueOp(methodName, args, returnType);
+        }
+        return defaultReturn(methodName, args, returnType);
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T> Cursor<T> emptyCursor() {
+        return (Cursor<T>) Proxy.newProxyInstance(
+                Cursor.class.getClassLoader(),
+                new Class<?>[]{Cursor.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "hasNext" -> Boolean.FALSE;
+                    case "isClosed" -> Boolean.TRUE;
+                    case "getCursorId", "getPosition" -> 0L;
+                    case "next" -> throw new java.util.NoSuchElementException();
+                    default -> null;
                 });
     }
 

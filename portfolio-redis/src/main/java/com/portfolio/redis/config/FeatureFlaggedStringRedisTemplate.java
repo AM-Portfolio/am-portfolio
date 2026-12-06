@@ -1,8 +1,10 @@
 package com.portfolio.redis.config;
 
 import com.am.libraries.featureflag.service.GrowthBookService;
+import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
@@ -34,8 +36,8 @@ public class FeatureFlaggedStringRedisTemplate extends StringRedisTemplate {
         this.growthBookService = growthBookService;
     }
 
-    private boolean enabled() {
-        return RedisTemplateFlagSupport.isEnabled(growthBookService, lastState);
+    private boolean available() {
+        return RedisTemplateFlagSupport.isAvailable(growthBookService, lastState);
     }
 
     @Override
@@ -74,34 +76,53 @@ public class FeatureFlaggedStringRedisTemplate extends StringRedisTemplate {
 
     @Override
     public Set<String> keys(String pattern) {
-        return enabled() ? super.keys(pattern) : Collections.emptySet();
+        return available()
+                ? RedisTemplateFlagSupport.executeWithCircuit(() -> super.keys(pattern), Collections::emptySet)
+                : Collections.emptySet();
     }
 
     @Override
     public Boolean hasKey(String key) {
-        return enabled() ? super.hasKey(key) : Boolean.FALSE;
+        return available()
+                ? RedisTemplateFlagSupport.executeWithCircuit(() -> super.hasKey(key), () -> Boolean.FALSE)
+                : Boolean.FALSE;
     }
 
     @Override
     public Boolean delete(String key) {
-        return enabled() ? super.delete(key) : RedisTemplateFlagSupport.releaseLocalLock(key);
+        return available()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.delete(key), () -> RedisTemplateFlagSupport.releaseLocalLock(key))
+                : RedisTemplateFlagSupport.releaseLocalLock(key);
     }
 
     @Override
     public Long delete(Collection<String> keys) {
-        return enabled() ? super.delete(keys) : RedisTemplateFlagSupport.releaseLocalLocks(keys);
+        return available()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.delete(keys), () -> RedisTemplateFlagSupport.releaseLocalLocks(keys))
+                : RedisTemplateFlagSupport.releaseLocalLocks(keys);
     }
 
     @Override
     public Boolean expire(String key, long timeout, TimeUnit unit) {
-        return enabled() ? super.expire(key, timeout, unit) : Boolean.FALSE;
+        return available()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.expire(key, timeout, unit), () -> Boolean.FALSE)
+                : Boolean.FALSE;
     }
 
     @Override
     public <T> T execute(RedisScript<T> script, List<String> keys, Object... args) {
-        if (enabled()) {
-            return super.execute(script, keys, args);
+        if (available()) {
+            return RedisTemplateFlagSupport.executeWithCircuit(
+                    () -> super.execute(script, keys, args),
+                    () -> executeLocalScriptFallback(script, keys, args));
         }
+        return executeLocalScriptFallback(script, keys, args);
+    }
+
+    private <T> T executeLocalScriptFallback(RedisScript<T> script, List<String> keys, Object... args) {
         if (script != null && keys != null && keys.size() == 1 && args != null && args.length == 1
                 && script.getScriptAsString().contains("del")) {
             long removed = RedisTemplateFlagSupport.releaseLocalLockIfOwner(keys.get(0), args[0]) ? 1L : 0L;
@@ -114,11 +135,25 @@ public class FeatureFlaggedStringRedisTemplate extends StringRedisTemplate {
 
     @Override
     public List<Object> executePipelined(RedisCallback<?> action) {
-        return enabled() ? super.executePipelined(action) : Collections.emptyList();
+        return available()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.executePipelined(action), Collections::emptyList)
+                : Collections.emptyList();
     }
 
     @Override
     public List<Object> executePipelined(RedisCallback<?> action, RedisSerializer<?> resultSerializer) {
-        return enabled() ? super.executePipelined(action, resultSerializer) : Collections.emptyList();
+        return available()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.executePipelined(action, resultSerializer), Collections::emptyList)
+                : Collections.emptyList();
+    }
+
+    @Override
+    public Cursor<String> scan(ScanOptions options) {
+        return available()
+                ? RedisTemplateFlagSupport.executeWithCircuit(
+                        () -> super.scan(options), RedisTemplateFlagSupport::emptyCursor)
+                : RedisTemplateFlagSupport.emptyCursor();
     }
 }
