@@ -737,16 +737,32 @@ public class MarketDataService {
         boolean skipRedis = !cashOpen;
         boolean skipMongoFirst = sessionClose && !cashOpen;
 
+        // During cash market hours (NORMAL path), prefer fresh Mongo stock_prices_cache
+        // ticks from am-stock-price-update before L1/Redis so live Kafka ticks are never
+        // shadowed by stale Redis/L1 entries.
+        if (cashOpen && !sessionClose && stockPriceMongoService != null) {
+            applyMongoPrices(normalized, result, true, false);
+        }
+
+        List<String> missing = normalized.stream()
+                .filter(s -> !result.containsKey(s))
+                .collect(Collectors.toList());
+
+        if (missing.isEmpty()) {
+            log.info("[MarketData] All {} symbols served from Mongo live cache.", result.size());
+            return finalizeMarketData(result, cashOpen, skipHistRepair);
+        }
+
         // 1. L1 in-pod cache — cash hours only (and never on SESSION_CLOSE heatmap
         // path).
         if (!skipL1) {
-            Map<String, MarketData> l1Hits = localCache.getAllPresent(normalized);
+            Map<String, MarketData> l1Hits = localCache.getAllPresent(missing);
             if (l1Hits != null && !l1Hits.isEmpty()) {
                 result.putAll(l1Hits);
             }
         }
 
-        List<String> missing = normalized.stream()
+        missing = normalized.stream()
                 .filter(s -> !result.containsKey(s))
                 .collect(Collectors.toList());
 
@@ -790,10 +806,10 @@ public class MarketDataService {
             return finalizeMarketData(result, cashOpen, skipHistRepair);
         }
 
-        // 3. MongoDB cache — skipped on SESSION_CLOSE after close so midday ticks
-        // cannot win.
-        if (!skipMongoFirst && stockPriceMongoService != null) {
-            applyMongoPrices(missing, result, cashOpen, sessionClose);
+        // 3. MongoDB cache (after-hours / fallback) — skipped on SESSION_CLOSE after close
+        // so midday ticks cannot win, and skipped when already checked first during cashOpen.
+        if (!cashOpen && !skipMongoFirst && stockPriceMongoService != null) {
+            applyMongoPrices(missing, result, false, sessionClose);
             missing = normalized.stream()
                     .filter(s -> !result.containsKey(s))
                     .collect(Collectors.toList());

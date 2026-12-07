@@ -246,4 +246,28 @@ class MarketDataServiceSessionCloseTest {
         assertEquals(2664.6, tcs.getLastPrice(), 0.01);
         assertEquals(2546.0, tcs.getPreviousClose(), 0.01);
     }
+
+    @Test
+    void cashOpen_normalPath_prefersFreshMongoTickOverRedisAndOhlc() {
+        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(true);
+        com.am.common.amcommondata.document.price.StockPriceDocument mongoTick =
+                com.am.common.amcommondata.document.price.StockPriceDocument.builder()
+                        .symbol("TCS")
+                        .lastPrice(2664.6)
+                        .previousClose(2546.0)
+                        .updatedAt(LocalDateTime.now(IST))
+                        .build();
+        when(stockPriceMongoService.getPrices(eq(List.of("TCS"))))
+                .thenReturn(Map.of("TCS", mongoTick));
+
+        Map<String, MarketData> result =
+                marketDataService.getMarketData(List.of("TCS"), QuoteFreshness.NORMAL);
+
+        MarketData tcs = result.get("TCS");
+        assertNotNull(tcs);
+        assertEquals(2664.6, tcs.getLastPrice(), 0.01);
+        assertEquals(2546.0, tcs.getPreviousClose(), 0.01);
+        verify(portfolioMarketDataRedisService, never()).getMarketData(anyList());
+        verify(marketDataApiClient, never()).getOhlcData(anyList(), anyString(), anyBoolean());
+    }
 }

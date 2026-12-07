@@ -184,6 +184,5 @@ class MarketDataServiceTest {
 
         assertEquals(96.33, result.get("GROWWDEFNC").getLastPrice());
         verify(marketDataApiClient, never()).getOhlcData(anyList(), anyString(), anyBoolean());
-        verify(stockPriceMongoService, never()).getPrices(anyList());
     }
 }
