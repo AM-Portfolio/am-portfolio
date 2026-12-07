@@ -221,4 +221,29 @@ class MarketDataServiceSessionCloseTest {
         assertEquals(1510.0, result.get("INFY").getLastPrice());
         verify(marketDataApiClient, never()).getOhlcData(anyList(), anyString(), anyBoolean());
     }
+
+    @Test
+    void normalPath_usesConfiguredWaveTimeout_waitsPast800ms() {
+        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(false);
+        when(stockPriceMongoService.getPrices(anyList())).thenReturn(Map.of());
+
+        MarketDataResponseWrapper wrapper = new MarketDataResponseWrapper();
+        MarketDataResponse response = new MarketDataResponse();
+        response.setLastPrice(2664.6);
+        response.setPreviousClose(2546.0);
+        wrapper.setData(Map.of("TCS", response));
+        when(marketDataApiClient.getOhlcData(eq(List.of("TCS")), anyString(), anyBoolean()))
+                .thenReturn(Mono.fromCallable(() -> {
+                    Thread.sleep(950L);
+                    return wrapper;
+                }));
+
+        Map<String, MarketData> result =
+                marketDataService.getMarketData(List.of("TCS"), QuoteFreshness.NORMAL);
+
+        MarketData tcs = result.get("TCS");
+        assertNotNull(tcs, "NORMAL OHLC call >800ms must not be dropped by waveTimeoutMs");
+        assertEquals(2664.6, tcs.getLastPrice(), 0.01);
+        assertEquals(2546.0, tcs.getPreviousClose(), 0.01);
+    }
 }
