@@ -125,6 +125,13 @@ public class MarketDataApiConfig {
         private int maxParallelChunks = 2;
 
         /**
+         * Join budget for normal OHLC waves (ms). Batch OHLC calls for 50-150 symbols
+         * can take several seconds when warming market-data caches; 800ms caused
+         * Merged 0/N and missing live prices.
+         */
+        private long waveTimeoutMs = 10000L;
+
+        /**
          * Join budget for SESSION_CLOSE OHLC waves (ms). Normal cash path keeps
          * a short join so overview stays snappy; heatmap after close must wait
          * for the bulk exchange quote.

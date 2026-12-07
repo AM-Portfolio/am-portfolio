@@ -492,9 +492,12 @@ public class MarketDataService {
         if (config != null && config.getBatch() != null && config.getBatch().getMaxParallelChunks() > 0) {
             maxParallel = config.getBatch().getMaxParallelChunks();
         }
-        // The HTTP client read timeout is tens of seconds. Using it as the join
-        // budget made every overview wait out a full wave before painting.
-        long waveTimeoutMs = 800L;
+        // Default 10s join budget for normal OHLC batches so 50-150 symbol calls do
+        // not drop valid multi-second responses as Merged 0/N.
+        long configuredWave = (config != null && config.getBatch() != null)
+                ? config.getBatch().getWaveTimeoutMs()
+                : 0L;
+        long waveTimeoutMs = configuredWave > 0 ? configuredWave : 10_000L;
         if (activeQuoteFreshness() == QuoteFreshness.SESSION_CLOSE) {
             maxParallel = 1;
             long configured = (config != null && config.getBatch() != null)
