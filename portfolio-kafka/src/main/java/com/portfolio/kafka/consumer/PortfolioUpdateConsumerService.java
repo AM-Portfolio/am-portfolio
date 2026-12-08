@@ -3,6 +3,7 @@ package com.portfolio.kafka.consumer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -31,6 +32,7 @@ import com.portfolio.service.intraday.IntradayCandleWarmService;
 import com.am.common.amcommondata.model.family.FamilyMember;
 import com.portfolio.service.portfolio.PortfolioHoldingsService;
 import com.portfolio.service.portfolio.PortfolioIntradayService;
+import com.portfolio.service.portfolio.PortfolioSummaryWarmService;
 import com.portfolio.service.resolver.PortfolioEquitySymbolNormalizer;
 import com.portfolio.service.scheduler.PortfolioHistoryJobService;
 
@@ -44,22 +46,35 @@ import java.util.stream.Collectors;
 /**
  * Consumes messages from the am-portfolio Kafka topic.
  *
- * <p>Messages can originate from two sources:
+ * <p>
+ * Messages can originate from two sources:
  * <ul>
- *   <li><b>Document Parser</b>  — serialised as {@link PortfolioUpdateEvent} (contains a {@code portfolioId} field)</li>
- *   <li><b>Trade Management</b> — serialised as {@link com.portfolio.model.events.trade.TradePortfolioSyncEvent}
- *       (no {@code portfolioId} field; the portfolio is identified via the top-level {@code id} field)</li>
+ * <li><b>Document Parser</b> — serialised as {@link PortfolioUpdateEvent}
+ * (contains a {@code portfolioId} field)</li>
+ * <li><b>Trade Management</b> — serialised as
+ * {@link com.portfolio.model.events.trade.TradePortfolioSyncEvent}
+ * (no {@code portfolioId} field; the portfolio is identified via the top-level
+ * {@code id} field)</li>
  * </ul>
  *
  * <h3>Idempotency / de-duplication</h3>
- * <p>Kafka provides <em>at-least-once</em> delivery guarantees. This means the same message can be
- * delivered more than once (e.g. after a consumer restart before the offset was committed, or after a
- * network blip). Without protection this would cause duplicate equity holdings in MongoDB.
+ * <p>
+ * Kafka provides <em>at-least-once</em> delivery guarantees. This means the
+ * same message can be
+ * delivered more than once (e.g. after a consumer restart before the offset was
+ * committed, or after a
+ * network blip). Without protection this would cause duplicate equity holdings
+ * in MongoDB.
  *
- * <p>To guard against this, every consumed message is fingerprinted with a Redis key that encodes
- * the source, the portfolio-id and the Kafka offset.  The key is set <b>after</b> successful
- * processing with a TTL of {@value #DEDUP_TTL_HOURS} hours.  A second delivery of the same message
- * hits the Redis key, is recognised as a duplicate and is acknowledged-and-skipped without touching
+ * <p>
+ * To guard against this, every consumed message is fingerprinted with a Redis
+ * key that encodes
+ * the source, the portfolio-id and the Kafka offset. The key is set
+ * <b>after</b> successful
+ * processing with a TTL of {@value #DEDUP_TTL_HOURS} hours. A second delivery
+ * of the same message
+ * hits the Redis key, is recognised as a duplicate and is
+ * acknowledged-and-skipped without touching
  * MongoDB.
  */
 @Slf4j
@@ -70,28 +85,43 @@ import java.util.stream.Collectors;
 public class PortfolioUpdateConsumerService {
 
     // ── De-duplication constants ─────────────────────────────────────────────
-    private static final String DEDUP_KEY_PREFIX = "kafka:dedup:portfolio-update:";
-    private static final int    DEDUP_TTL_HOURS  = 24;
+    @Value("${REDIS_KEY_PREFIX:portfolio:}")
+    private String redisKeyPrefix;
+
+    private String dedupKeyPrefix() {
+        String p = (redisKeyPrefix == null || redisKeyPrefix.isBlank()) ? "portfolio:" : redisKeyPrefix;
+        return p + "kafka:dedup:portfolio-update:";
+    }
+
+    private static final int DEDUP_TTL_HOURS = 24;
 
     // ── Dependencies ─────────────────────────────────────────────────────────
-    private final ObjectMapper                  objectMapper;
-    private final PortfolioMapperv1             portfolioMapper;
-    private final PortfolioService              portfolioService;
-    private final PortfolioEventPublisher       portfolioEventPublisher;
+    private final ObjectMapper objectMapper;
+    private final PortfolioMapperv1 portfolioMapper;
+    private final PortfolioService portfolioService;
+    private final PortfolioEventPublisher portfolioEventPublisher;
+    @org.springframework.lang.Nullable
     private final PortfolioHoldingsRedisService portfolioHoldingsRedisService;
+    @org.springframework.lang.Nullable
     private final com.portfolio.redis.service.PortfolioSummaryRedisService portfolioSummaryRedisService;
+    @org.springframework.lang.Nullable
+    private final com.portfolio.redis.service.PortfolioHeatmapRedisService portfolioHeatmapRedisService;
+    @org.springframework.lang.Nullable
     private final com.portfolio.redis.service.ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
+    @org.springframework.lang.Nullable
     private final com.portfolio.redis.service.PortfolioIntelligenceRedisService portfolioIntelligenceRedisService;
     private final PortfolioEquitySymbolNormalizer portfolioEquitySymbolNormalizer;
-    private final StringRedisTemplate           stringRedisTemplate;
-    private final PortfolioHistoryJobService    portfolioHistoryJobService;
-    private final PortfolioIntradayService      portfolioIntradayService;
-    private final IntradayCandleWarmService     intradayCandleWarmService;
-    private final PortfolioSnapshotService      portfolioSnapshotService;
-    private final CasImportService              casImportService;
-    private final NpsImportService              npsImportService;
-    private final FamilyMemberService           familyMemberService;
-    private final PortfolioHoldingsService      portfolioHoldingsService;
+    @org.springframework.lang.Nullable
+    private final StringRedisTemplate stringRedisTemplate;
+    private final PortfolioHistoryJobService portfolioHistoryJobService;
+    private final PortfolioIntradayService portfolioIntradayService;
+    private final IntradayCandleWarmService intradayCandleWarmService;
+    private final PortfolioSnapshotService portfolioSnapshotService;
+    private final CasImportService casImportService;
+    private final NpsImportService npsImportService;
+    private final FamilyMemberService familyMemberService;
+    private final PortfolioHoldingsService portfolioHoldingsService;
+    private final ObjectProvider<PortfolioSummaryWarmService> summaryWarmService;
 
     @Value("${app.kafka.portfolio.consumer.id:am-portfolio-consumer-group}")
     private String consumerGroupId;
@@ -104,18 +134,15 @@ public class PortfolioUpdateConsumerService {
         objectMapper.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     }
 
-    @KafkaListener(
-            topics          = "${app.kafka.portfolio.topic:${app.kafka.portfolio.consumer.topic:am-portfolio}}",
-            groupId         = "${app.kafka.portfolio.consumer.id:am-portfolio-group-1}",
-            containerFactory = "kafkaListenerContainerFactory")
+    @KafkaListener(topics = "${app.kafka.portfolio.topic:${app.kafka.portfolio.consumer.topic:am-portfolio}}", groupId = "${app.kafka.portfolio.consumer.id:am-portfolio-group-1}", containerFactory = "kafkaListenerContainerFactory")
     public void consume(
             org.apache.kafka.clients.consumer.ConsumerRecord<String, String> record,
             Acknowledgment acknowledgment) {
 
         String message = record.value();
-        long   offset  = record.offset();
-        int    partition = record.partition();
-        String topic   = record.topic();
+        long offset = record.offset();
+        int partition = record.partition();
+        String topic = record.topic();
 
         log.info("Received message from topic={} partition={} offset={}", topic, partition, offset);
 
@@ -129,16 +156,18 @@ public class PortfolioUpdateConsumerService {
 
             if ("TRADE_SYNC".equals(eventType)) {
                 // ── Trade-management path ─────────────────────────────────────
-                com.portfolio.model.events.trade.TradePortfolioSyncEvent event =
-                        objectMapper.treeToValue(rootNode, com.portfolio.model.events.trade.TradePortfolioSyncEvent.class);
-                log.info("Parsed TradePortfolioSyncEvent: eventId={} source={} dataVersion={} id={} portfolioId={} action={}",
+                com.portfolio.model.events.trade.TradePortfolioSyncEvent event = objectMapper.treeToValue(rootNode,
+                        com.portfolio.model.events.trade.TradePortfolioSyncEvent.class);
+                log.info(
+                        "Parsed TradePortfolioSyncEvent: eventId={} source={} dataVersion={} id={} portfolioId={} action={}",
                         event.getEventId(), event.getSource(), event.getDataVersion(),
                         event.getId(), event.getPortfolioId(), event.getAction());
 
-                // Use the producer-assigned eventId for stable deduplication (CloudEvents standard).
+                // Use the producer-assigned eventId for stable deduplication (CloudEvents
+                // standard).
                 // Fall back to offset-based key for older messages that pre-date this field.
                 String dedupKey = (event.getEventId() != null)
-                        ? DEDUP_KEY_PREFIX + "eventId:" + event.getEventId()
+                        ? dedupKeyPrefix() + "eventId:" + event.getEventId()
                         : buildDedupKey("TRADE", event.getId(), offset, partition);
 
                 if (isDuplicate(dedupKey)) {
@@ -195,7 +224,8 @@ public class PortfolioUpdateConsumerService {
 
                 String dedupKey = buildDedupKey("DOC", pid, offset, partition);
                 if (isDuplicate(dedupKey)) {
-                    log.warn("[DEDUP] Skipping already-processed Document message: portfolioId={} offset={}", pid, offset);
+                    log.warn("[DEDUP] Skipping already-processed Document message: portfolioId={} offset={}", pid,
+                            offset);
                     acknowledgment.acknowledge();
                     return;
                 }
@@ -241,12 +271,14 @@ public class PortfolioUpdateConsumerService {
         if (member != null) {
             event.setFamilyMemberId(member.getId());
             event.setFamilyMemberName(member.getDisplayName());
-            log.info("Stamped familyMemberId={} name={} on PortfolioUpdate identityMatch={} holderEmail={} portfolioId={} broker={}",
+            log.info(
+                    "Stamped familyMemberId={} name={} on PortfolioUpdate identityMatch={} holderEmail={} portfolioId={} broker={}",
                     member.getId(), member.getDisplayName(), event.getIdentityMatch(),
                     event.getHolderEmail(), event.getPortfolioId(), event.getBrokerType());
         } else if (event.getIdentityMatch() != null
                 && "FAMILY".equalsIgnoreCase(event.getIdentityMatch().trim())) {
-            log.warn("FAMILY identityMatch but no FamilyMember resolved userId={} holderEmail={} holderName={} portfolioId={} broker={}",
+            log.warn(
+                    "FAMILY identityMatch but no FamilyMember resolved userId={} holderEmail={} holderName={} portfolioId={} broker={}",
                     event.getUserId(), event.getHolderEmail(), event.getHolderName(),
                     event.getPortfolioId(), event.getBrokerType());
         }
@@ -263,7 +295,8 @@ public class PortfolioUpdateConsumerService {
     private void processDocumentMessage(PortfolioUpdateEvent event) {
         attachFamilyMember(event);
         if (isUnresolvedFamily(event)) {
-            log.warn("Skipping FAMILY upsert with no family member userId={} holderEmail={} holderName={} portfolioId={} broker={}",
+            log.warn(
+                    "Skipping FAMILY upsert with no family member userId={} holderEmail={} holderName={} portfolioId={} broker={}",
                     event.getUserId(), event.getHolderEmail(), event.getHolderName(),
                     event.getPortfolioId(), event.getBrokerType());
             return;
@@ -280,30 +313,44 @@ public class PortfolioUpdateConsumerService {
         PortfolioModelV1 saved = portfolioService.upsertDocumentPortfolio(portfolioModel);
         if (saved != null && saved.getOwner() != null) {
             String portfolioId = saved.getId() != null ? saved.getId().toString() : null;
-            portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);
-            if (saved.getFamilyMemberId() != null && !saved.getFamilyMemberId().isBlank()) {
-                portfolioHoldingsRedisService.evictPortfolioHoldings(
-                        saved.getOwner(), "all:" + saved.getFamilyMemberId());
+            if (portfolioHoldingsRedisService != null) {
+                portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);
+                if (saved.getFamilyMemberId() != null && !saved.getFamilyMemberId().isBlank()) {
+                    portfolioHoldingsRedisService.evictPortfolioHoldings(
+                            saved.getOwner(), "all:" + saved.getFamilyMemberId());
+                }
             }
             portfolioHoldingsService.evictPaintCacheForUser(saved.getOwner());
-            portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
-            if (portfolioId != null) {
-                portfolioIntelligenceRedisService.evict(portfolioId);
+            if (portfolioSummaryRedisService != null)
+                portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
+            if (portfolioHeatmapRedisService != null)
+                portfolioHeatmapRedisService.evictForUser(saved.getOwner());
+            if (portfolioIntelligenceRedisService != null) {
+                if (portfolioId != null) {
+                    portfolioIntelligenceRedisService.evict(portfolioId);
+                }
+                portfolioIntelligenceRedisService.evictAggregateForUser(saved.getOwner());
             }
-            portfolioIntelligenceRedisService.evictAggregateForUser(saved.getOwner());
-            activeMarketSymbolPublisher.publishFromPortfolio(saved);
+            if (activeMarketSymbolPublisher != null)
+                activeMarketSymbolPublisher.publishFromPortfolio(saved);
             enqueueDocumentHistoryAndWarmIntraday(saved, portfolioId);
+            PortfolioSummaryWarmService warm = summaryWarmService.getIfAvailable();
+            if (warm != null) {
+                warm.warmUserAsync(saved.getOwner());
+            }
         }
         publishUpdate(saved, event.getSource(), event.getPortfolioId());
     }
 
     /**
-     * After document/email upsert: kick daily history backfill and warm session intraday
+     * After document/email upsert: kick daily history backfill and warm session
+     * intraday
      * so chart TF 1D / 1Y can load without waiting for EOD.
      */
     private void enqueueDocumentHistoryAndWarmIntraday(PortfolioModelV1 saved, String portfolioId) {
         String owner = saved.getOwner();
-        // Delete+resync mints a new UUID — attach prior chart days so UI is not empty for ~1m+.
+        // Delete+resync mints a new UUID — attach prior chart days so UI is not empty
+        // for ~1m+.
         if (portfolioId != null && saved.getBrokerType() != null) {
             try {
                 int rebound = portfolioSnapshotService.rebindOrphanedBrokerSnapshots(
@@ -357,7 +404,10 @@ public class PortfolioUpdateConsumerService {
         });
     }
 
-    /** Comma-separated tickers from saved equities (cap 80) for automatic candle warm. */
+    /**
+     * Comma-separated tickers from saved equities (cap 80) for automatic candle
+     * warm.
+     */
     private static String holdingsSymbolsCsv(PortfolioModelV1 saved) {
         if (saved == null || saved.getEquityModels() == null || saved.getEquityModels().isEmpty()) {
             return null;
@@ -386,7 +436,8 @@ public class PortfolioUpdateConsumerService {
 
         if ("DELETE_PORTFOLIO".equals(portfolioModel.getLastTradeAction())) {
             String owner = portfolioModel.getOwner();
-            // Trade payload: id = Mongo UUID, portfolioId field = human name (see PortfolioSyncEvent).
+            // Trade payload: id = Mongo UUID, portfolioId field = human name (see
+            // PortfolioSyncEvent).
             String portfolioName = event.getPortfolioId();
             String portfolioUuid = null;
             if (event.getId() != null && !event.getId().isBlank()) {
@@ -415,18 +466,27 @@ public class PortfolioUpdateConsumerService {
             portfolioService.deletePortfolioByIdAndOwner(idToDelete, owner);
 
             if (portfolioUuid != null) {
-                portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioUuid);
-                portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioUuid);
-                portfolioIntelligenceRedisService.evict(portfolioUuid);
-                portfolioIntelligenceRedisService.evictAggregateForUser(owner);
+                if (portfolioHoldingsRedisService != null)
+                    portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioUuid);
+                if (portfolioSummaryRedisService != null)
+                    portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioUuid);
+                if (portfolioHeatmapRedisService != null)
+                    portfolioHeatmapRedisService.evictForUser(owner);
+                if (portfolioIntelligenceRedisService != null) {
+                    portfolioIntelligenceRedisService.evict(portfolioUuid);
+                    portfolioIntelligenceRedisService.evictAggregateForUser(owner);
+                }
             }
             if (portfolioName != null && !portfolioName.isBlank()
                     && (portfolioUuid == null || !portfolioName.equals(portfolioUuid))) {
-                portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioName);
-                portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioName);
+                if (portfolioHoldingsRedisService != null)
+                    portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioName);
+                if (portfolioSummaryRedisService != null)
+                    portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioName);
             }
 
-            // Always fan-out DELETE when we have a UUID so analysis cannot stay stale after Mongo miss.
+            // Always fan-out DELETE when we have a UUID so analysis cannot stay stale after
+            // Mongo miss.
             if (portfolioUuid != null) {
                 portfolioEventPublisher.publishPortfolioDelete(
                         owner, portfolioUuid, portfolioName, event.getSource());
@@ -439,7 +499,8 @@ public class PortfolioUpdateConsumerService {
         }
 
         // Batch ISIN→ticker normalize (same as HTTP /sync) before persist —
-        // Must not block Mongo upsert if Market Data is slow/down (same as document path).
+        // Must not block Mongo upsert if Market Data is slow/down (same as document
+        // path).
         try {
             portfolioEquitySymbolNormalizer.normalizePortfolio(portfolioModel);
         } catch (Exception e) {
@@ -449,17 +510,25 @@ public class PortfolioUpdateConsumerService {
         PortfolioModelV1 saved = portfolioService.updateTradePortfolio(portfolioModel);
         if (saved != null && saved.getOwner() != null) {
             String portfolioId = saved.getId() != null ? saved.getId().toString() : null;
-            portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);
-            if (saved.getFamilyMemberId() != null && !saved.getFamilyMemberId().isBlank()) {
-                portfolioHoldingsRedisService.evictPortfolioHoldings(
-                        saved.getOwner(), "all:" + saved.getFamilyMemberId());
+            if (portfolioHoldingsRedisService != null) {
+                portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);
+                if (saved.getFamilyMemberId() != null && !saved.getFamilyMemberId().isBlank()) {
+                    portfolioHoldingsRedisService.evictPortfolioHoldings(
+                            saved.getOwner(), "all:" + saved.getFamilyMemberId());
+                }
             }
-            portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
-            if (portfolioId != null) {
-                portfolioIntelligenceRedisService.evict(portfolioId);
+            if (portfolioSummaryRedisService != null)
+                portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
+            if (portfolioHeatmapRedisService != null)
+                portfolioHeatmapRedisService.evictForUser(saved.getOwner());
+            if (portfolioIntelligenceRedisService != null) {
+                if (portfolioId != null) {
+                    portfolioIntelligenceRedisService.evict(portfolioId);
+                }
+                portfolioIntelligenceRedisService.evictAggregateForUser(saved.getOwner());
             }
-            portfolioIntelligenceRedisService.evictAggregateForUser(saved.getOwner());
-            activeMarketSymbolPublisher.publishFromPortfolio(saved);
+            if (activeMarketSymbolPublisher != null)
+                activeMarketSymbolPublisher.publishFromPortfolio(saved);
         }
         publishUpdate(saved, "TRADE", event.getId());
     }
@@ -478,38 +547,49 @@ public class PortfolioUpdateConsumerService {
     /**
      * Builds a unique Redis key for this message.
      *
-     * <p>The key encodes: consumer-group + source + portfolioId + partition + offset.
-     * Using the Kafka offset makes the key unique per physical message delivery position,
+     * <p>
+     * The key encodes: consumer-group + source + portfolioId + partition + offset.
+     * Using the Kafka offset makes the key unique per physical message delivery
+     * position,
      * which is the correct granularity for at-least-once deduplication.
      */
     private String buildDedupKey(String source, String portfolioId, long offset, int partition) {
-        return DEDUP_KEY_PREFIX + consumerGroupId + ":" + source + ":" + portfolioId
+        return dedupKeyPrefix() + consumerGroupId + ":" + source + ":" + portfolioId
                 + ":p" + partition + ":o" + offset;
     }
 
     /**
      * Returns {@code true} if this message has already been successfully processed.
-     * Fails open (returns {@code false}) if Redis is unavailable to avoid blocking progress.
+     * Fails open (returns {@code false}) if Redis is unavailable to avoid blocking
+     * progress.
      */
     private boolean isDuplicate(String dedupKey) {
+        if (stringRedisTemplate == null) {
+            return false;
+        }
         try {
             Boolean exists = stringRedisTemplate.hasKey(dedupKey);
             return Boolean.TRUE.equals(exists);
-        } catch (Exception e) {
-            log.warn("[DEDUP] Redis check failed for key={} — treating as non-duplicate to avoid blocking: {}", dedupKey, e.getMessage());
+        } catch (Throwable e) {
+            log.warn("[DEDUP] Redis check failed for key={} — treating as non-duplicate to avoid blocking: {}",
+                    dedupKey, e.getMessage());
             return false; // Fail open: process the message rather than stalling
         }
     }
 
     /**
      * Marks a message as successfully processed in Redis with a TTL.
-     * Fails silently if Redis is unavailable — the worst case is a single re-process on restart.
+     * Fails silently if Redis is unavailable — the worst case is a single
+     * re-process on restart.
      */
     private void markProcessed(String dedupKey) {
+        if (stringRedisTemplate == null) {
+            return;
+        }
         try {
             stringRedisTemplate.opsForValue().set(dedupKey, "1", Duration.ofHours(DEDUP_TTL_HOURS));
             log.debug("[DEDUP] Marked as processed: {}", dedupKey);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             log.warn("[DEDUP] Redis write failed for key={}: {}", dedupKey, e.getMessage());
         }
     }

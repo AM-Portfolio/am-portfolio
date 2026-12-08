@@ -8,13 +8,19 @@ import java.util.stream.Collectors;
 
 import org.springframework.stereotype.Component;
 
+import com.portfolio.marketdata.model.MutualFundNavMark;
 import com.portfolio.marketdata.service.MarketDataService;
+import com.portfolio.marketdata.service.MutualFundNavService;
+import com.portfolio.marketdata.service.QuoteFreshness;
+import com.portfolio.marketdata.service.SessionQuoteService;
 import com.portfolio.model.market.MarketData;
 import com.portfolio.model.portfolio.EquityHoldings;
 import com.portfolio.model.reference.ListedEquitySectorCatalog;
 import com.portfolio.model.resolver.TradingSymbolResolver;
 import com.portfolio.model.portfolio.HoldingInstrumentClassifier;
+import com.portfolio.model.portfolio.SchemeMfDisplayNames;
 import com.portfolio.model.portfolio.v1.PortfolioSummaryV1;
+import com.portfolio.redis.service.PortfolioSectorRedisService;
 import com.portfolio.redis.session.CashSessionClock;
 import com.am.common.amcommondata.service.price.StockPriceMongoService;
 import com.am.common.amcommondata.document.price.StockPriceDocument;
@@ -24,6 +30,9 @@ import com.am.common.amcommondata.document.marketcap.MarketCapDocument;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Locale;
 
 import org.springframework.lang.Nullable;
 
@@ -34,25 +43,63 @@ import io.micrometer.observation.annotation.Observed;
 public class PortfolioCalculator {
 
     private final MarketDataService marketDataService;
+    private final SessionQuoteService sessionQuoteService;
     private final MarketCapMongoService marketCapMongoService;
     private final StockPriceMongoService stockPriceMongoService;
+    private final MutualFundNavService mutualFundNavService;
+    private final PortfolioSectorRedisService portfolioSectorRedisService;
     private final com.portfolio.basket.client.EtfApiClient etfApiClient;
     private final java.util.concurrent.Executor taskExecutor;
     private final CashSessionClock cashSessionClock;
 
     public PortfolioCalculator(
             MarketDataService marketDataService,
+            @Nullable SessionQuoteService sessionQuoteService,
             MarketCapMongoService marketCapMongoService,
             StockPriceMongoService stockPriceMongoService,
+            @Nullable MutualFundNavService mutualFundNavService,
+            @Nullable PortfolioSectorRedisService portfolioSectorRedisService,
             com.portfolio.basket.client.EtfApiClient etfApiClient,
             @org.springframework.beans.factory.annotation.Qualifier("taskExecutor") java.util.concurrent.Executor taskExecutor,
             @Nullable CashSessionClock cashSessionClock) {
         this.marketDataService = marketDataService;
+        this.sessionQuoteService = sessionQuoteService;
         this.marketCapMongoService = marketCapMongoService;
         this.stockPriceMongoService = stockPriceMongoService;
+        this.mutualFundNavService = mutualFundNavService;
+        this.portfolioSectorRedisService = portfolioSectorRedisService;
         this.etfApiClient = etfApiClient;
         this.taskExecutor = taskExecutor;
         this.cashSessionClock = cashSessionClock;
+    }
+
+    /**
+     * Stamp sector / industry / productClass without quote enrich.
+     * Used for MF/ETF demat rows that skip {@link #enrichHoldings} so X-Ray expand
+     * can join product-bucket slices the same way heatmap forces ETF/MF sectors.
+     */
+    public void classifyInstrumentMeta(List<EquityHoldings> holdings) {
+        if (holdings == null || holdings.isEmpty()) {
+            return;
+        }
+        for (EquityHoldings holding : holdings) {
+            if (holding == null) {
+                continue;
+            }
+            String symbol = holding.getSymbol();
+            String isin = holding.getIsin();
+            String assetClass = holding.getAssetClass();
+            String name = holding.getName();
+            String priceSource = holding.getPriceSource() != null
+                    ? holding.getPriceSource()
+                    : HoldingInstrumentClassifier.PRICE_COST;
+            holding.setSector(HoldingInstrumentClassifier.resolveSector(
+                    holding.getSector(), symbol, isin, priceSource, assetClass, name));
+            holding.setIndustry(HoldingInstrumentClassifier.resolveIndustry(
+                    holding.getIndustry(), symbol, isin, priceSource, assetClass, name));
+            holding.setProductClass(HoldingInstrumentClassifier.productClass(
+                    assetClass, symbol, isin, priceSource, name));
+        }
     }
 
     /**
@@ -86,35 +133,32 @@ public class PortfolioCalculator {
                         log.error("Market cap fetch failed: {}", ex.getMessage());
                         return Map.of();
                     });
-            
+
             marketCapFuture.thenAcceptAsync(apiResults -> {
-                        if (apiResults != null && !apiResults.isEmpty()) {
-                            List<MarketCapDocument> docs = apiResults.values().stream()
-                                    .map(match -> MarketCapDocument.builder()
-                                            .symbol(match.getSymbol())
-                                            .sector(match.getSector())
-                                            .industry(match.getIndustry())
-                                            .marketCapType(match.getMarketCapType())
-                                            .marketCapValue(match.getMarketCapValue() != null ? match.getMarketCapValue().doubleValue() : null)
-                                            .companyName(match.getCompanyName())
-                                            .updatedAt(LocalDateTime.now())
-                                            .build())
-                                    .collect(Collectors.toList());
-                            marketCapMongoService.saveAll(docs);
-                        }
-                    }, taskExecutor);
+                if (apiResults != null && !apiResults.isEmpty()) {
+                    List<MarketCapDocument> docs = apiResults.values().stream()
+                            .map(match -> MarketCapDocument.builder()
+                                    .symbol(match.getSymbol())
+                                    .sector(match.getSector())
+                                    .industry(match.getIndustry())
+                                    .marketCapType(match.getMarketCapType())
+                                    .marketCapValue(
+                                            match.getMarketCapValue() != null ? match.getMarketCapValue().doubleValue()
+                                                    : null)
+                                    .companyName(match.getCompanyName())
+                                    .updatedAt(LocalDateTime.now())
+                                    .build())
+                            .collect(Collectors.toList());
+                    marketCapMongoService.saveAll(docs);
+                }
+            }, taskExecutor);
         }
 
-
-        // 2. Data Lookup (Redis -> Mongo -> API handled automatically by MarketDataService)
-        Map<String, MarketData> apiData = Map.of();
-        try {
-            apiData = marketDataService.getMarketData(symbols);
-        } catch (Exception e) {
-            log.error("MarketDataService fetch failed: {}", e.getMessage());
-        }
-        
-        final Map<String, MarketData> finalApiDataForEnrich = (apiData == null) ? Map.of() : apiData;
+        // 2+3. Equity quotes and MF NAV in parallel with single bounded 2.0s budget
+        // (never 3s + 6s sequential).
+        var quotesAndMf = fetchQuotesAndMfParallel(symbols, equityHoldings, "enrich");
+        final Map<String, MarketData> finalApiDataForEnrich = quotesAndMf.apiData();
+        final Map<String, MutualFundNavMark> finalMfMarks = quotesAndMf.mfMarks();
 
         // Market Cap: do not block holdings first paint (apply when already done)
         Map<String, com.portfolio.marketdata.model.BatchSearchResponse.SecurityMatch> finalMarketCapMapTemp = Map.of();
@@ -126,14 +170,23 @@ public class PortfolioCalculator {
             }
         }
         final Map<String, com.portfolio.marketdata.model.BatchSearchResponse.SecurityMatch> finalMarketCapMap = finalMarketCapMapTemp;
+        final Map<String, StockPriceDocument> batchMongoPrices = loadBatchMongoPrices(equityHoldings);
+        final Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors = loadBatchSectors(equityHoldings);
+        final Map<String, PortfolioSectorRedisService.SectorMeta> sectorWrites = new java.util.LinkedHashMap<>();
 
-        return equityHoldings.stream()
-                .map(holding -> enrichHolding(holding, finalApiDataForEnrich, finalMarketCapMap, cachedMarketCap))
+        List<EquityHoldings> result = equityHoldings.stream()
+                .map(holding -> enrichHolding(
+                        holding, finalApiDataForEnrich, finalMarketCapMap, cachedMarketCap, finalMfMarks,
+                        batchMongoPrices, batchSectors, sectorWrites))
+                .map(this::applySchemeMfDisplayLabels)
                 .collect(Collectors.toList());
+        flushSectorWrites(sectorWrites);
+        return result;
     }
 
     /**
-     * Re-apply LTP / prevClose from MarketDataService onto an existing holdings structure
+     * Re-apply LTP / prevClose from MarketDataService onto an existing holdings
+     * structure
      * (cache hit path). Skips market-cap and ETF HTTP so warm path stays fast.
      */
     public List<EquityHoldings> repriceHoldings(List<EquityHoldings> equityHoldings) {
@@ -141,36 +194,285 @@ public class PortfolioCalculator {
             return equityHoldings;
         }
         List<String> symbols = quoteSymbols(equityHoldings);
-        Map<String, MarketData> apiData = Map.of();
-        try {
-            apiData = marketDataService.getMarketData(symbols);
-        } catch (Exception e) {
-            log.error("MarketDataService reprice failed: {}", e.getMessage());
-        }
-        final Map<String, MarketData> finalApiData = (apiData == null) ? Map.of() : apiData;
-        return equityHoldings.stream()
-                .map(holding -> enrichHolding(holding, finalApiData, Map.of(), Map.of()))
+        var quotesAndMf = fetchQuotesAndMfParallel(symbols, equityHoldings, "reprice");
+        final Map<String, MarketData> finalApiData = quotesAndMf.apiData();
+        final Map<String, MutualFundNavMark> finalMfMarks = quotesAndMf.mfMarks();
+        final Map<String, StockPriceDocument> batchMongoPrices = loadBatchMongoPrices(equityHoldings);
+        final Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors = loadBatchSectors(equityHoldings);
+        final Map<String, PortfolioSectorRedisService.SectorMeta> sectorWrites = new java.util.LinkedHashMap<>();
+        List<EquityHoldings> result = equityHoldings.stream()
+                .map(holding -> enrichHolding(
+                        holding, finalApiData, Map.of(), Map.of(), finalMfMarks,
+                        batchMongoPrices, batchSectors, sectorWrites))
+                .map(this::applySchemeMfDisplayLabels)
                 .collect(Collectors.toList());
+        flushSectorWrites(sectorWrites);
+        return result;
     }
 
-    /** Listed tickers only. An unresolved ISIN has no OHLC row and stalls the batch. */
+    private void flushSectorWrites(Map<String, PortfolioSectorRedisService.SectorMeta> sectorWrites) {
+        if (portfolioSectorRedisService == null || sectorWrites.isEmpty()) {
+            return;
+        }
+        try {
+            portfolioSectorRedisService.putAll(sectorWrites);
+        } catch (Exception e) {
+            log.debug("[Holdings] batch sector redis write failed: {}", e.getMessage());
+        }
+    }
+
+    private record QuotesAndMf(Map<String, MarketData> apiData, Map<String, MutualFundNavMark> mfMarks) {
+    }
+
+    private QuotesAndMf fetchQuotesAndMfParallel(
+            List<String> symbols, List<EquityHoldings> equityHoldings, String phase) {
+        java.util.concurrent.CompletableFuture<Map<String, MarketData>> quotesFuture = java.util.concurrent.CompletableFuture
+                .supplyAsync(
+                        () -> loadSessionQuotes(symbols), taskExecutor)
+                .exceptionally(ex -> {
+                    log.warn("[Holdings] {} quote fetch failed: {}", phase, ex.getMessage());
+                    return Map.of();
+                });
+        java.util.concurrent.CompletableFuture<Map<String, MutualFundNavMark>> mfFuture = java.util.concurrent.CompletableFuture
+                .supplyAsync(
+                        () -> loadMutualFundMarks(equityHoldings), taskExecutor)
+                .exceptionally(ex -> {
+                    log.warn("[Holdings] {} MF NAV fetch failed: {}", phase, ex.getMessage());
+                    return Map.of();
+                });
+        try {
+            java.util.concurrent.CompletableFuture.allOf(quotesFuture, mfFuture)
+                    .get(10000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            log.debug("[Holdings] {} quotes/MF combined await timed out at 10.0s: {}", phase, e.getMessage());
+        }
+        Map<String, MarketData> apiData = quotesFuture.getNow(Map.of());
+        Map<String, MutualFundNavMark> mfMarks = mfFuture.getNow(Map.of());
+        return new QuotesAndMf(apiData != null ? apiData : Map.of(), mfMarks != null ? mfMarks : Map.of());
+    }
+
+    private Map<String, StockPriceDocument> loadBatchMongoPrices(List<EquityHoldings> equityHoldings) {
+        if (stockPriceMongoService == null || equityHoldings == null || equityHoldings.isEmpty()) {
+            return Map.of();
+        }
+        java.util.LinkedHashSet<String> lookup = new java.util.LinkedHashSet<>();
+        for (EquityHoldings h : equityHoldings) {
+            if (h == null || h.getSymbol() == null || h.getSymbol().isBlank()) {
+                continue;
+            }
+            boolean schemeMf = HoldingInstrumentClassifier.isSchemeMfHolding(
+                    h.getAssetClass(), h.getSymbol(), h.getIsin(), h.getName());
+            if (schemeMf) {
+                continue;
+            }
+            lookup.add(h.getSymbol());
+            String cleaned = cleanSymbol(h.getSymbol());
+            if (cleaned != null && !cleaned.isBlank()) {
+                lookup.add(cleaned);
+            }
+        }
+        if (lookup.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            Map<String, StockPriceDocument> docs = stockPriceMongoService.getPrices(new ArrayList<>(lookup));
+            return docs != null ? docs : Map.of();
+        } catch (Exception e) {
+            log.debug("[Holdings] Batch Mongo price lookup failed: {}", e.getMessage());
+            return Map.of();
+        }
+    }
+
+    private Map<String, PortfolioSectorRedisService.SectorMeta> loadBatchSectors(List<EquityHoldings> equityHoldings) {
+        if (portfolioSectorRedisService == null || equityHoldings == null || equityHoldings.isEmpty()) {
+            return Map.of();
+        }
+        java.util.LinkedHashSet<String> missing = new java.util.LinkedHashSet<>();
+        for (EquityHoldings h : equityHoldings) {
+            if (h != null && h.getSymbol() != null && !h.getSymbol().isBlank()
+                    && HoldingInstrumentClassifier.isMissingSector(h.getSector())) {
+                missing.add(h.getSymbol());
+            }
+        }
+        if (missing.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            Map<String, PortfolioSectorRedisService.SectorMeta> hits = portfolioSectorRedisService
+                    .getBySymbols(new ArrayList<>(missing));
+            return hits != null ? hits : Map.of();
+        } catch (Exception e) {
+            log.debug("[Holdings] Batch sector redis read failed: {}", e.getMessage());
+            return Map.of();
+        }
+    }
+
+    private Map<String, MarketData> loadSessionQuotes(List<String> symbols) {
+        if (symbols == null || symbols.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            if (sessionQuoteService != null) {
+                return sessionQuoteService.getQuotes(symbols);
+            }
+            boolean cashOpen = isCashOpen();
+            return marketDataService.getMarketData(symbols, !cashOpen, QuoteFreshness.NORMAL);
+        } catch (Exception e) {
+            log.error("Session quote fetch failed: {}", e.getMessage());
+            return Map.of();
+        }
+    }
+
+    private Map<String, MutualFundNavMark> loadMutualFundMarks(List<EquityHoldings> equityHoldings) {
+        if (mutualFundNavService == null || equityHoldings == null || equityHoldings.isEmpty()) {
+            return Map.of();
+        }
+        List<String> isins = new ArrayList<>();
+        for (EquityHoldings h : equityHoldings) {
+            if (h == null) {
+                continue;
+            }
+            String isin = h.getIsin();
+            String symbol = h.getSymbol();
+            if (HoldingInstrumentClassifier.isSchemeMfHolding(
+                    h.getAssetClass(), symbol, isin, h.getName())) {
+                String key = firstNonBlank(isin, symbol);
+                if (key != null) {
+                    isins.add(key);
+                }
+            }
+        }
+        if (isins.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            Map<String, MutualFundNavMark> marks = mutualFundNavService.getMarks(isins);
+            return marks != null ? marks : Map.of();
+        } catch (Exception e) {
+            log.warn("[Holdings] MF NAV fetch failed: {}", e.getMessage());
+            return Map.of();
+        }
+    }
+
+    private static String firstNonBlank(String a, String b) {
+        if (a != null && !a.isBlank()) {
+            return a;
+        }
+        if (b != null && !b.isBlank()) {
+            return b;
+        }
+        return null;
+    }
+
+    /**
+     * Listed tickers only. Skip ISIN-shaped symbols and scheme-MF rows (book key /
+     * display
+     * label must not hit equity OHLC).
+     */
     private static List<String> quoteSymbols(List<EquityHoldings> equityHoldings) {
         return equityHoldings.stream()
+                .filter(h -> h.getSymbol() != null)
+                .filter(h -> !h.getSymbol().endsWith("-F"))
+                .filter(h -> !isNonQuotedAssetClass(h.getAssetClass()))
+                .filter(h -> !TradingSymbolResolver.looksLikeIsin(h.getSymbol()))
+                .filter(h -> !HoldingInstrumentClassifier.mustKeepIsinBookKey(
+                        h.getAssetClass(), h.getSymbol(), h.getIsin(), h.getName()))
                 .map(EquityHoldings::getSymbol)
-                .filter(symbol -> symbol != null)
-                .filter(symbol -> !symbol.endsWith("-F"))
-                .filter(symbol -> !TradingSymbolResolver.looksLikeIsin(symbol))
+                .distinct()
                 .collect(Collectors.toList());
     }
 
-    private EquityHoldings enrichHolding(EquityHoldings holding, 
+    private static boolean isNonQuotedAssetClass(String assetClass) {
+        if (assetClass == null || assetClass.isBlank()) {
+            return false;
+        }
+        String norm = assetClass.trim().toUpperCase(java.util.Locale.ROOT);
+        return "DEBT".equals(norm) || "FIXED_INCOME".equals(norm) || "BOND".equals(norm)
+                || "CASH".equals(norm) || "NPS".equals(norm)
+                || "MUTUAL_FUND_FOLIO".equals(norm);
+    }
+
+    /**
+     * Read-path only: human Symbol/Company for scheme MF. Keeps {@code isin} as
+     * identity;
+     * does not change Mongo book keys. Broker-clean first; optional catalog
+     * schemeName unused
+     * in this slice.
+     */
+    private EquityHoldings applySchemeMfDisplayLabels(EquityHoldings holding) {
+        if (holding == null) {
+            return holding;
+        }
+        if (!HoldingInstrumentClassifier.mustKeepIsinBookKey(
+                holding.getAssetClass(), holding.getSymbol(), holding.getIsin(), holding.getName())) {
+            return holding;
+        }
+        String isinKey = holding.getIsin() != null && !holding.getIsin().isBlank()
+                ? holding.getIsin().trim().toUpperCase()
+                : (TradingSymbolResolver.looksLikeIsin(holding.getSymbol())
+                        ? holding.getSymbol().trim().toUpperCase()
+                        : null);
+        if (isinKey == null) {
+            return holding;
+        }
+        // Prefer existing isin field for identity even after symbol becomes a display
+        // label.
+        if (holding.getIsin() == null || holding.getIsin().isBlank()) {
+            holding.setIsin(isinKey);
+        }
+        String brokerName = holding.getName();
+        String displayName = SchemeMfDisplayNames.resolveDisplayName(null, brokerName, isinKey);
+        String displaySymbol = SchemeMfDisplayNames.resolveDisplaySymbol(null, brokerName, isinKey);
+        if (displayName != null) {
+            holding.setName(displayName);
+        }
+        if (displaySymbol != null) {
+            holding.setSymbol(displaySymbol);
+        }
+        return holding;
+    }
+
+    private EquityHoldings enrichHolding(EquityHoldings holding,
             Map<String, MarketData> marketDataMap,
             Map<String, com.portfolio.marketdata.model.BatchSearchResponse.SecurityMatch> marketCapMap,
-            Map<String, MarketCapDocument> cachedMarketCap) {
-            
+            Map<String, MarketCapDocument> cachedMarketCap,
+            Map<String, MutualFundNavMark> mfMarks,
+            Map<String, StockPriceDocument> batchMongoPrices,
+            Map<String, PortfolioSectorRedisService.SectorMeta> batchSectors,
+            Map<String, PortfolioSectorRedisService.SectorMeta> sectorWrites) {
+
         String symbol = holding.getSymbol();
         if (symbol == null)
             return holding;
+
+        // Shared Redis sector (pre-fetched in batch) before Mongo/API market-cap
+        if (batchSectors != null && !batchSectors.isEmpty()
+                && HoldingInstrumentClassifier.isMissingSector(holding.getSector())) {
+            PortfolioSectorRedisService.SectorMeta meta = batchSectors.get(symbol);
+            if (meta == null) {
+                meta = batchSectors.get(symbol.toUpperCase(Locale.ROOT));
+            }
+            if (meta != null) {
+                if (!HoldingInstrumentClassifier.isMissingSector(meta.sector())) {
+                    holding.setSector(meta.sector());
+                }
+                if (!HoldingInstrumentClassifier.isMissingSector(meta.industry())) {
+                    holding.setIndustry(meta.industry());
+                }
+                if (meta.marketCapType() != null) {
+                    holding.setMarketCapCategory(meta.marketCapType());
+                    if (holding.getMarketCap() == null) {
+                        holding.setMarketCap(meta.marketCapType());
+                    }
+                }
+                if (meta.marketCapValue() != null) {
+                    holding.setMarketCapValue(meta.marketCapValue());
+                }
+                if (meta.companyName() != null && (holding.getName() == null || holding.getName().isBlank())) {
+                    holding.setName(meta.companyName());
+                }
+            }
+        }
 
         // Enrich with market cap data
         if (cachedMarketCap != null && cachedMarketCap.containsKey(symbol)) {
@@ -218,20 +520,42 @@ public class PortfolioCalculator {
         Double currentPrice = null;
         Double previousClosePrice = null;
         String priceSource = null;
-        // Durable import mark (not live LTP) — survives enrich overwrite of currentPrice.
+        // Durable import mark (not live LTP) — survives enrich overwrite of
+        // currentPrice.
         Double importMarkPrice = holding.getImportMarkPrice() != null && holding.getImportMarkPrice() > 0
                 ? holding.getImportMarkPrice()
                 : null;
 
-        // Waterfall Price Assignment
-        if (marketDataMap != null) {
+        boolean schemeMf = HoldingInstrumentClassifier.isSchemeMfHolding(
+                holding.getAssetClass(), symbol, holding.getIsin(), holding.getName());
+
+        // Scheme MF: NAV + prior NAV (never equity LTP / Kafka stock_prices_cache)
+        if (schemeMf && mfMarks != null && !mfMarks.isEmpty()) {
+            MutualFundNavMark navMark = resolveMfMark(mfMarks, holding.getIsin(), symbol);
+            if (navMark != null && navMark.nav() > 0) {
+                currentPrice = navMark.nav();
+                priceSource = HoldingInstrumentClassifier.PRICE_NAV;
+                if (navMark.previousNav() != null && navMark.previousNav() > 0) {
+                    previousClosePrice = navMark.previousNav();
+                }
+                if (navMark.schemeName() != null && !navMark.schemeName().isBlank()
+                        && (holding.getName() == null || holding.getName().isBlank())) {
+                    holding.setName(navMark.schemeName());
+                }
+                if (navMark.navDate() != null) {
+                    holding.setPriceAsOf(navMark.navDate().atStartOfDay());
+                }
+            }
+        }
+
+        // Equity / listed ETF waterfall (skip when scheme MF already marked)
+        if (!schemeMf && marketDataMap != null) {
             MarketData apiItem = marketDataMap.get(symbol);
             if (apiItem == null) {
-                // Try looking up with cleaned symbol (strips prefix and suffix)
                 String cleaned = cleanSymbol(symbol);
                 apiItem = marketDataMap.get(cleaned);
             }
-            
+
             if (apiItem != null) {
                 Double lastPrice = apiItem.getLastPrice();
                 if (lastPrice != null && lastPrice > 0) {
@@ -241,62 +565,76 @@ public class PortfolioCalculator {
                     currentPrice = apiItem.getOhlc().getClose();
                     priceSource = HoldingInstrumentClassifier.PRICE_LIVE;
                 }
-                
+
                 Double prevClose = apiItem.getPreviousClose();
                 if (prevClose != null && prevClose > 0) {
-                    // After hours, last≈prev usually means broker rolled close — not a flat session.
-                    // MarketDataService already tried hist repair; if still collapsed, omit day P&L.
                     if (!isCashOpen() && MarketDataService.needsPriorSessionClose(apiItem)) {
-                        log.warn("[Holdings] {} excluded from Today's P&L — collapsed last≈prev after hours (repair miss).", symbol);
+                        log.warn(
+                                "[Holdings] {} excluded from Today's P&L — collapsed last≈prev after hours (repair miss).",
+                                symbol);
                     } else {
                         previousClosePrice = prevClose;
                     }
                 } else {
-                    log.warn("[Holdings] {} excluded from Today's P&L — no previousClose (OHLC open is not a day baseline).", symbol);
+                    log.warn(
+                            "[Holdings] {} excluded from Today's P&L — no previousClose (OHLC open is not a day baseline).",
+                            symbol);
                 }
 
                 if (apiItem.getTimestamp() != null) {
-                    holding.setPriceAsOf(LocalDateTime.ofInstant(apiItem.getTimestamp(), java.time.ZoneId.of("Asia/Kolkata")));
+                    holding.setPriceAsOf(
+                            LocalDateTime.ofInstant(apiItem.getTimestamp(), java.time.ZoneId.of("Asia/Kolkata")));
                 }
             }
         }
 
-        // Fallback Tier 2: Mongo for last and/or previousClose when live data is incomplete
-        if ((currentPrice == null || previousClosePrice == null) && stockPriceMongoService != null && symbol != null) {
-            try {
-                Map<String, StockPriceDocument> priceDocs = stockPriceMongoService.getPrices(List.of(symbol, cleanSymbol(symbol)));
-                if (priceDocs != null && !priceDocs.isEmpty()) {
-                    StockPriceDocument priceDoc = priceDocs.get(symbol);
-                    if (priceDoc == null) {
-                        priceDoc = priceDocs.get(cleanSymbol(symbol));
+        // Equity: Mongo stock_prices_cache (pre-fetched in batch) — after hours prefer
+        // complete last+prev when distinct
+        if (!schemeMf && batchMongoPrices != null && !batchMongoPrices.isEmpty() && symbol != null) {
+            StockPriceDocument priceDoc = batchMongoPrices.get(symbol);
+            if (priceDoc == null) {
+                priceDoc = batchMongoPrices.get(cleanSymbol(symbol));
+            }
+            if (priceDoc != null) {
+                Double mongoLast = priceDoc.getLastPrice() != null && priceDoc.getLastPrice() > 0
+                        ? priceDoc.getLastPrice()
+                        : null;
+                Double mongoPrev = priceDoc.getPreviousClose() != null && priceDoc.getPreviousClose() > 0
+                        ? priceDoc.getPreviousClose()
+                        : null;
+                boolean mongoComplete = mongoLast != null && mongoPrev != null
+                        && MarketDataService.isDistinctPrior(mongoPrev, mongoLast)
+                        && (isCashOpen() || MarketDataService.isUsableAfterHoursMongoDoc(priceDoc));
+                if (!isCashOpen() && mongoComplete) {
+                    currentPrice = mongoLast;
+                    previousClosePrice = mongoPrev;
+                    priceSource = HoldingInstrumentClassifier.PRICE_LAST;
+                } else {
+                    if (currentPrice == null && mongoLast != null) {
+                        currentPrice = mongoLast;
+                        priceSource = HoldingInstrumentClassifier.PRICE_LAST;
                     }
-                    if (priceDoc != null) {
-                        if (currentPrice == null && priceDoc.getLastPrice() != null && priceDoc.getLastPrice() > 0) {
-                            currentPrice = priceDoc.getLastPrice();
-                            priceSource = HoldingInstrumentClassifier.PRICE_LAST;
-                        }
-                        if (previousClosePrice == null && priceDoc.getPreviousClose() != null && priceDoc.getPreviousClose() > 0) {
-                            Double mongoPrev = priceDoc.getPreviousClose();
-                            if (!isCashOpen() && currentPrice != null
-                                    && !MarketDataService.isDistinctPrior(mongoPrev, currentPrice)) {
-                                log.warn("[Holdings] {} Mongo previousClose still collapsed after hours — omit day P&L.", symbol);
-                            } else {
-                                previousClosePrice = mongoPrev;
-                            }
+                    if (previousClosePrice == null && mongoPrev != null) {
+                        if (!isCashOpen() && currentPrice != null
+                                && !MarketDataService.isDistinctPrior(mongoPrev, currentPrice)) {
+                            log.warn("[Holdings] {} Mongo previousClose still collapsed after hours — omit day P&L.",
+                                    symbol);
+                        } else {
+                            previousClosePrice = mongoPrev;
                         }
                     }
                 }
-            } catch (Exception e) {
-                log.debug("[Holdings] Could not retrieve Mongo price fallback for {}: {}", symbol, e.getMessage());
             }
         }
 
-        // Fallback Tier 3: cost basis, then durable import/statement mark (never invent Invested).
+        // Fallback Tier 3: cost basis, then durable import/statement mark (never invent
+        // Invested).
         if (currentPrice == null) {
             if (holding.getAverageBuyingPrice() != null && holding.getAverageBuyingPrice() > 0) {
                 currentPrice = holding.getAverageBuyingPrice();
                 priceSource = HoldingInstrumentClassifier.PRICE_COST;
-            } else if (holding.getInvestmentCost() != null && holding.getQuantity() != null && holding.getQuantity() > 0) {
+            } else if (holding.getInvestmentCost() != null && holding.getQuantity() != null
+                    && holding.getQuantity() > 0) {
                 currentPrice = holding.getInvestmentCost() / holding.getQuantity();
                 priceSource = HoldingInstrumentClassifier.PRICE_COST;
             } else if (importMarkPrice != null && importMarkPrice > 0) {
@@ -310,9 +648,14 @@ public class PortfolioCalculator {
 
         holding.setPriceSource(priceSource);
         String isin = holding.getIsin();
-        holding.setSector(HoldingInstrumentClassifier.resolveSector(holding.getSector(), symbol, isin, priceSource));
-        holding.setIndustry(HoldingInstrumentClassifier.resolveIndustry(holding.getIndustry(), symbol, isin, priceSource));
-        holding.setProductClass(HoldingInstrumentClassifier.productClass(symbol, isin, priceSource));
+        String assetClass = holding.getAssetClass();
+        String name = holding.getName();
+        holding.setSector(HoldingInstrumentClassifier.resolveSector(
+                holding.getSector(), symbol, isin, priceSource, assetClass, name));
+        holding.setIndustry(HoldingInstrumentClassifier.resolveIndustry(
+                holding.getIndustry(), symbol, isin, priceSource, assetClass, name));
+        holding.setProductClass(HoldingInstrumentClassifier.productClass(
+                assetClass, symbol, isin, priceSource, name));
 
         if (currentPrice != null) {
             holding.setCurrentPrice(round(currentPrice));
@@ -322,11 +665,17 @@ public class PortfolioCalculator {
                 holding.setCurrentValue(round(currentValue));
 
                 // Real cost only — never invent Invested/Return from mark (mail/CAS).
-                boolean costKnown = (holding.getAverageBuyingPrice() != null && holding.getAverageBuyingPrice() > 0)
-                        || (holding.getInvestmentCost() != null && holding.getInvestmentCost() > 0);
-                if (costKnown && holding.getInvestmentCost() != null && holding.getInvestmentCost() > 0) {
-                    double gainLoss = currentValue - holding.getInvestmentCost();
-                    double gainLossPct = (gainLoss / holding.getInvestmentCost()) * 100;
+                Double investmentCost = holding.getInvestmentCost();
+                Double averageBuyingPrice = holding.getAverageBuyingPrice();
+                if ((investmentCost == null || investmentCost <= 0)
+                        && averageBuyingPrice != null && averageBuyingPrice > 0
+                        && holding.getQuantity() > 0) {
+                    investmentCost = averageBuyingPrice * holding.getQuantity();
+                    holding.setInvestmentCost(investmentCost);
+                }
+                if (investmentCost != null && investmentCost > 0) {
+                    double gainLoss = currentValue - investmentCost;
+                    double gainLossPct = (gainLoss / investmentCost) * 100;
                     holding.setGainLoss(round(gainLoss));
                     holding.setGainLossPercentage(round(gainLossPct));
                 } else {
@@ -370,6 +719,21 @@ public class PortfolioCalculator {
             }
         }
 
+        if (portfolioSectorRedisService != null
+                && !HoldingInstrumentClassifier.isMissingSector(holding.getSector())) {
+            sectorWrites.put(
+                    symbol,
+                    new PortfolioSectorRedisService.SectorMeta(
+                            symbol,
+                            holding.getSector(),
+                            holding.getIndustry(),
+                            holding.getMarketCapCategory() != null
+                                    ? holding.getMarketCapCategory()
+                                    : holding.getMarketCap(),
+                            holding.getMarketCapValue(),
+                            holding.getName()));
+        }
+
         return holding;
     }
 
@@ -396,8 +760,10 @@ public class PortfolioCalculator {
     }
 
     /**
-     * All-scope completeness: every non-empty broker book in {@code portfolios} must be cost-known.
-     * Empty books (no qty&gt;0 holdings) are skipped. No non-empty books → incomplete.
+     * All-scope completeness: every non-empty broker book in {@code portfolios}
+     * must be cost-known.
+     * Empty books (no qty&gt;0 holdings) are skipped. No non-empty books →
+     * incomplete.
      */
     public static boolean aggregateCostBasisComplete(
             List<com.am.common.amcommondata.model.PortfolioModelV1> portfolios,
@@ -433,7 +799,9 @@ public class PortfolioCalculator {
         return anyNonEmpty;
     }
 
-    /** Null invested + overall return when cost is incomplete for the summary scope. */
+    /**
+     * Null invested + overall return when cost is incomplete for the summary scope.
+     */
     public static void applyCostBasisCompleteness(
             PortfolioSummaryV1 summary, boolean costBasisComplete) {
         if (summary == null) {
@@ -468,7 +836,8 @@ public class PortfolioCalculator {
             currentValue = totalInvestmentValue;
         }
 
-        // When cost basis is unknown, prefer sum of per-holding gainLoss (import-mark / cost)
+        // When cost basis is unknown, prefer sum of per-holding gainLoss (import-mark /
+        // cost)
         // instead of treating invested=0 as "entire market value is profit".
         Double totalGainLoss;
         Double totalGainLossPct;
@@ -492,7 +861,8 @@ public class PortfolioCalculator {
             }
         }
 
-        // Missing baselines must stay null — never collapse to 0.0 (looks like a flat session).
+        // Missing baselines must stay null — never collapse to 0.0 (looks like a flat
+        // session).
         boolean anyDayBaseline = enrichedHoldings.stream().anyMatch(h -> h.getTodayGainLoss() != null);
         Double todayGainLoss = null;
         Double todayGainLossPct = null;
@@ -501,7 +871,8 @@ public class PortfolioCalculator {
                     .filter(h -> h.getTodayGainLoss() != null)
                     .mapToDouble(EquityHoldings::getTodayGainLoss)
                     .sum();
-            // After hours, last≈prev quotes often sum to ~0 — treat as missing so overview can
+            // After hours, last≈prev quotes often sum to ~0 — treat as missing so overview
+            // can
             // freeze day P&L from LTP mark vs prior session (not a fake flat day).
             if (!isCashOpen() && Math.abs(daySum) < 0.005) {
                 todayGainLoss = null;
@@ -525,7 +896,8 @@ public class PortfolioCalculator {
                 .totalGainLossPercentage(totalGainLossPct)
                 .todayGainLoss(todayGainLoss)
                 .todayGainLossPercentage(todayGainLossPct)
-                .totalAssets((int) enrichedHoldings.stream().filter(h -> h.getQuantity() != null && h.getQuantity() > 0).count())
+                .totalAssets((int) enrichedHoldings.stream().filter(h -> h.getQuantity() != null && h.getQuantity() > 0)
+                        .count())
                 .gainersCount(gainers)
                 .losersCount(losers)
                 .todayGainersCount(todayGainers)
@@ -540,7 +912,8 @@ public class PortfolioCalculator {
         if (cashSessionClock != null) {
             return cashSessionClock.isCashOpen();
         }
-        // Unknown clock: use IST cash hours — never assume open (weekend would fake day P&L ≈ 0).
+        // Unknown clock: use IST cash hours — never assume open (weekend would fake day
+        // P&L ≈ 0).
         return com.portfolio.service.portfolio.PortfolioHoldingsService.isCashOpenIst(
                 LocalDateTime.now(java.time.ZoneId.of("Asia/Kolkata")));
     }
@@ -598,6 +971,23 @@ public class PortfolioCalculator {
                 || HoldingInstrumentClassifier.looksLikeEtfOrScheme(symbol, null);
     }
 
+    private static MutualFundNavMark resolveMfMark(
+            Map<String, MutualFundNavMark> mfMarks, String isin, String symbol) {
+        if (mfMarks == null || mfMarks.isEmpty()) {
+            return null;
+        }
+        if (isin != null && !isin.isBlank()) {
+            MutualFundNavMark byIsin = mfMarks.get(isin.toUpperCase(Locale.ROOT));
+            if (byIsin != null) {
+                return byIsin;
+            }
+        }
+        if (symbol != null && !symbol.isBlank()) {
+            return mfMarks.get(symbol.toUpperCase(Locale.ROOT));
+        }
+        return null;
+    }
+
     private String cleanSymbol(String symbol) {
         if (symbol == null || symbol.isEmpty()) {
             return symbol;
@@ -610,4 +1000,3 @@ public class PortfolioCalculator {
         return com.portfolio.model.util.SymbolResolver.normalize(cleaned);
     }
 }
-

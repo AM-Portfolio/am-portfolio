@@ -102,4 +102,26 @@ public class KafkaConfig {
         factory.getContainerProperties().setObservationEnabled(true);
         return factory;
     }
+
+    @Bean
+    public ConsumerFactory<String, String> stockPriceBatchConsumerFactory() {
+        Map<String, Object> props = kafkaConfigs();
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 500);
+        return new DefaultKafkaConsumerFactory<>(props);
+    }
+
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, String> stockPriceBatchKafkaListenerContainerFactory(
+            @org.springframework.beans.factory.annotation.Value("${app.kafka.stock.concurrency:3}") int concurrency) {
+        ConcurrentKafkaListenerContainerFactory<String, String> factory = new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(stockPriceBatchConsumerFactory());
+        factory.setBatchListener(true);
+        factory.setConcurrency(Math.max(1, concurrency));
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
+        factory.getContainerProperties().setObservationEnabled(true);
+        return factory;
+    }
 }

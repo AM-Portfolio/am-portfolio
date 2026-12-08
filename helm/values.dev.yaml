@@ -2,7 +2,6 @@
 # Registers am-portfolio on https://am-dev.asrax.in/portfolio/* via Traefik.
 environment: dev
 
-
 # Dev Vault secret paths — key mappings are in vault-mappings.yaml
 vault:
   secretPaths:
@@ -12,8 +11,6 @@ vault:
       path: apps/data/dev/services/am-auth
     infra:
       path: apps/data/dev/infra/postgres
-    portfolio:
-      path: apps/data/dev/services/am-portfolio
     parser:
       path: apps/data/dev/services/am-parser
     market:
@@ -73,7 +70,19 @@ env:
   # HistoryJob + chart caches need Redis; application.yml defaults these to false.
   REDIS_CACHE_ENABLED: "true"
   PORTFOLIO_REDIS_ENABLED: "true"
+  REDIS_KEY_PREFIX: "am-portfolio-dev:"
   KAFKA_ENABLED: "true"
+  # Env list replaces am.security.public-paths defaults — keep Trade S2S paths.
+  AM_SECURITY_PUBLIC_PATHS_0: "/actuator/**"
+  AM_SECURITY_PUBLIC_PATHS_1: "/health"
+  AM_SECURITY_PUBLIC_PATHS_2: "/swagger-ui.html"
+  AM_SECURITY_PUBLIC_PATHS_3: "/swagger-ui/**"
+  AM_SECURITY_PUBLIC_PATHS_4: "/v3/api-docs/**"
+  AM_SECURITY_PUBLIC_PATHS_5: "/api-docs/**"
+  AM_SECURITY_PUBLIC_PATHS_6: "/v1/portfolios/internal/**"
+  AM_SECURITY_PUBLIC_PATHS_7: "/v1/portfolios/sync"
+  # Keep pod Ready when mongo.asrax.in blips; mongo still visible on /actuator/health.
+  MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE: "readinessState"
   PROJ_KAFKA_BOOTSTRAP_SERVERS: "kafka.infra-dev.svc.cluster.local:9092"
   KAFKA_BOOTSTRAP_SERVERS: "kafka.infra-dev.svc.cluster.local:9092"
   KAFKA_SECURITY_PROTOCOL: "SASL_PLAINTEXT"
@@ -84,8 +93,8 @@ env:
 
 resources:
   limits:
-    cpu: 1000m
-    memory: 1024Mi
+    cpu: 1500m
+    memory: 1536Mi
   requests:
-    cpu: 100m
-    memory: 256Mi
+    cpu: 500m
+    memory: 512Mi

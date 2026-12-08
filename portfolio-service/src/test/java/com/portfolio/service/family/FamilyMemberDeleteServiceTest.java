@@ -52,7 +52,8 @@ class FamilyMemberDeleteServiceTest {
         when(portfolioDocumentRepository.findByOwnerAndFamilyMemberId("u1", "fm1"))
                 .thenReturn(List.of(
                         PortfolioDocument.builder().id("book-a").build(),
-                        PortfolioDocument.builder().id("book-b").build()));
+                        PortfolioDocument.builder().id("book-b").build()))
+                .thenReturn(List.of());
         when(casImportRepository.deleteByOwnerAndFamilyMemberId("u1", "fm1")).thenReturn(1L);
         when(npsImportRepository.deleteByOwnerAndFamilyMemberId("u1", "fm1")).thenReturn(0L);
 

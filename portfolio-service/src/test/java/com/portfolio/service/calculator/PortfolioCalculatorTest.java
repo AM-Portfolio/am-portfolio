@@ -22,6 +22,8 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
@@ -48,7 +50,8 @@ class PortfolioCalculatorTest {
 
     @BeforeEach
     void setUp() {
-        portfolioCalculator = new PortfolioCalculator(marketDataService, marketCapMongoService, stockPriceMongoService, etfApiClient, Runnable::run, null);
+        portfolioCalculator = new PortfolioCalculator(
+                marketDataService, null, marketCapMongoService, stockPriceMongoService, null, null, etfApiClient, Runnable::run, null);
         holding = new EquityHoldings();
         holding.setSymbol("TCS");
         holding.setQuantity(10.0);
@@ -65,7 +68,7 @@ class PortfolioCalculatorTest {
 
     @Test
     void enrichHoldings_Success() {
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("TCS", marketData));
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("TCS", marketData));
         
         BatchSearchResponse.SecurityMatch match = new BatchSearchResponse.SecurityMatch();
         match.setMarketCapValue(100000000000L);
@@ -85,12 +88,11 @@ class PortfolioCalculatorTest {
 
     @Test
     void enrichHoldings_FallbackToMongo() {
-        // Mock marketDataService to return the fallback price, simulating MarketDataService's internal MongoDB fallback
         com.portfolio.model.market.MarketData apiData = new com.portfolio.model.market.MarketData();
         apiData.setSymbol("TCS");
         apiData.setLastPrice(3100.0);
         
-        lenient().when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("TCS", apiData));
+        lenient().when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("TCS", apiData));
         lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Collections.emptyMap());
 
@@ -101,7 +103,7 @@ class PortfolioCalculatorTest {
 
     @Test
     void enrichHoldings_CostBasisFallback() {
-        when(marketDataService.getMarketData(anyList())).thenReturn(Collections.emptyMap());
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Collections.emptyMap());
         when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
@@ -115,7 +117,66 @@ class PortfolioCalculatorTest {
     }
 
     @Test
-    void enrichHoldings_infSchemeGetsEtfSector() {
+    void enrichHoldings_schemeMfUsesNavForDayPercent() {
+        com.portfolio.marketdata.service.MutualFundNavService navService =
+                org.mockito.Mockito.mock(com.portfolio.marketdata.service.MutualFundNavService.class);
+        portfolioCalculator = new PortfolioCalculator(
+                marketDataService, null, marketCapMongoService, stockPriceMongoService, navService, null, etfApiClient, Runnable::run, null);
+
+        EquityHoldings mf = new EquityHoldings();
+        mf.setSymbol("INF277KA1976");
+        mf.setIsin("INF277KA1976");
+        mf.setQuantity(10.0);
+        mf.setAverageBuyingPrice(40.0);
+        mf.setInvestmentCost(400.0);
+        when(navService.getMarks(anyList())).thenReturn(Map.of(
+                "INF277KA1976",
+                new com.portfolio.marketdata.model.MutualFundNavMark(
+                        "INF277KA1976", "Test Scheme", 41.0, 40.0, java.time.LocalDate.of(2026, 11, 27))));
+        lenient().when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Collections.emptyMap());
+        lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
+        lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
+
+        EquityHoldings enriched = portfolioCalculator.enrichHoldings(List.of(mf)).get(0);
+        assertEquals(41.0, enriched.getCurrentPrice());
+        assertEquals(com.portfolio.model.portfolio.HoldingInstrumentClassifier.PRICE_NAV, enriched.getPriceSource());
+        assertEquals(2.5, enriched.getPercentageChange(), 0.01);
+        assertEquals(2.5, enriched.getTodayGainLossPercentage(), 0.01);
+        assertNotNull(enriched.getTodayGainLoss());
+    }
+
+    @Test
+    void enrichHoldings_afterHoursPrefersMongoLastAndPrev() {
+        com.portfolio.redis.session.CashSessionClock clock =
+                org.mockito.Mockito.mock(com.portfolio.redis.session.CashSessionClock.class);
+        when(clock.isCashOpen()).thenReturn(false);
+        portfolioCalculator = new PortfolioCalculator(
+                marketDataService, null, marketCapMongoService, stockPriceMongoService, null, null, etfApiClient, Runnable::run, clock);
+
+        MarketData wrong = MarketData.builder()
+                .symbol("TCS")
+                .lastPrice(2572.5)
+                .previousClose(2517.3)
+                .build();
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("TCS", wrong));
+        com.am.common.amcommondata.document.price.StockPriceDocument mongo =
+                com.am.common.amcommondata.document.price.StockPriceDocument.builder()
+                        .symbol("TCS")
+                        .lastPrice(2572.5)
+                        .previousClose(2640.3)
+                        .build();
+        when(stockPriceMongoService.getPrices(anyList())).thenReturn(Map.of("TCS", mongo));
+        lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
+
+        EquityHoldings enriched = portfolioCalculator.enrichHoldings(List.of(holding)).get(0);
+        assertEquals(2572.5, enriched.getCurrentPrice());
+        double expectedPct = (2572.5 - 2640.3) / 2640.3 * 100.0;
+        assertEquals(expectedPct, enriched.getPercentageChange(), 0.05);
+    }
+
+    @Test
+    void enrichHoldings_infSchemeGetsMutualFundSector() {
+        // Bare INF* without ETF/BEES name is scheme-MF book key - Mutual Funds, not ETF mosaic.
         EquityHoldings gold = new EquityHoldings();
         gold.setSymbol("INF277KA1976");
         gold.setIsin("INF277KA1976");
@@ -123,15 +184,76 @@ class PortfolioCalculatorTest {
         gold.setAverageBuyingPrice(14.68);
         gold.setInvestmentCost(102.76);
         MarketData md = MarketData.builder().symbol("INF277KA1976").lastPrice(13.3).previousClose(13.5).build();
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("INF277KA1976", md));
+        lenient().when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("INF277KA1976", md));
         lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
         EquityHoldings enriched = portfolioCalculator.enrichHoldings(List.of(gold)).get(0);
+        assertEquals("Mutual Funds", enriched.getSector());
+        assertEquals("INF277KA1976", enriched.getIsin());
+    }
+
+    @Test
+    void enrichHoldings_listedEtfTickerKeepsEtfSector() {
+        EquityHoldings bees = new EquityHoldings();
+        bees.setSymbol("NIFTYBEES");
+        bees.setIsin("INF204KB14I2");
+        bees.setName("NIPPON INDIA ETF NIFTY 50 BEES");
+        bees.setQuantity(10.0);
+        bees.setAverageBuyingPrice(200.0);
+        bees.setInvestmentCost(2000.0);
+        MarketData md = MarketData.builder().symbol("NIFTYBEES").lastPrice(292.0).previousClose(295.0).build();
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("NIFTYBEES", md));
+        lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
+        lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
+
+        EquityHoldings enriched = portfolioCalculator.enrichHoldings(List.of(bees)).get(0);
+        assertEquals("NIFTYBEES", enriched.getSymbol());
         assertEquals("Exchange Traded Funds (ETFs)", enriched.getSector());
         assertEquals("ETF", enriched.getProductClass());
-        assertEquals("LIVE", enriched.getPriceSource());
-        assertEquals(13.3, enriched.getCurrentPrice());
+        assertEquals(292.0, enriched.getCurrentPrice());
+    }
+
+    @Test
+    void enrichHoldings_schemeMfGetsDisplaySymbolFromBrokerName() {
+        EquityHoldings scheme = new EquityHoldings();
+        scheme.setSymbol("INF247L01CE3");
+        scheme.setIsin("INF247L01CE3");
+        scheme.setName("MOTILAL OSWAL AMC LTD#MOTILAL OSWAL MF- MOTILAL OSWAL LARGE CAP FUND-DIRECT-GROWTH");
+        scheme.setAssetClass("mutual_fund_demat");
+        scheme.setQuantity(85208.657);
+        scheme.setImportMarkPrice(13.593);
+
+        EquityHoldings equity = new EquityHoldings();
+        equity.setSymbol("HDFCBANK");
+        equity.setIsin("INE040A01034");
+        equity.setName("HDFC BANK LIMITED");
+        equity.setQuantity(10.0);
+        equity.setAverageBuyingPrice(800.0);
+        equity.setInvestmentCost(8000.0);
+
+        MarketData md = MarketData.builder().symbol("HDFCBANK").lastPrice(857.0).previousClose(860.0).build();
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("HDFCBANK", md));
+        lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
+        lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
+
+        List<EquityHoldings> results = portfolioCalculator.enrichHoldings(List.of(scheme, equity));
+        EquityHoldings mf = results.stream()
+                .filter(h -> "INF247L01CE3".equalsIgnoreCase(h.getIsin()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("INF247L01CE3", mf.getIsin());
+        assertFalse(mf.getSymbol().toUpperCase().startsWith("INF"));
+        assertTrue(mf.getSymbol().toUpperCase().contains("MOTILAL OSWAL LARGE CAP"));
+        assertFalse(mf.getName().contains("#"));
+        assertTrue(mf.getName().toUpperCase().contains("MOTILAL OSWAL LARGE CAP"));
+
+        EquityHoldings bank = results.stream()
+                .filter(h -> "HDFCBANK".equals(h.getSymbol()))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("HDFCBANK", bank.getSymbol());
+        assertEquals(857.0, bank.getCurrentPrice());
     }
 
     @Test
@@ -143,7 +265,7 @@ class PortfolioCalculatorTest {
         platforms.setQuantity(1.0);
         platforms.setAverageBuyingPrice(1119.0);
         platforms.setInvestmentCost(1119.0);
-        when(marketDataService.getMarketData(anyList())).thenReturn(Collections.emptyMap());
+        lenient().when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Collections.emptyMap());
         lenient().when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
@@ -161,9 +283,9 @@ class PortfolioCalculatorTest {
             .symbol("TCS")
             .lastPrice(3300.0)
             .ohlc(OhlcData.builder().open(3200.0).close(3250.0).build())
-            // NO previousClose — open must NOT be used as day baseline
+            // NO previousClose � open must NOT be used as day baseline
             .build();
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("TCS", data));
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("TCS", data));
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
         holding.setTodayGainLoss(500.0);
@@ -187,7 +309,7 @@ class PortfolioCalculatorTest {
             .ohlc(OhlcData.builder().close(3250.0).build())
             // NO previousClose or open set
             .build();
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("TCS", data));
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("TCS", data));
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
         
         // Seed holding with stale P&L metrics
@@ -245,14 +367,14 @@ class PortfolioCalculatorTest {
                 org.mockito.Mockito.mock(com.portfolio.redis.session.CashSessionClock.class);
         when(clock.isCashOpen()).thenReturn(false);
         portfolioCalculator = new PortfolioCalculator(
-                marketDataService, marketCapMongoService, stockPriceMongoService, etfApiClient, Runnable::run, clock);
+                marketDataService, null, marketCapMongoService, stockPriceMongoService, null, null, etfApiClient, Runnable::run, clock);
 
         MarketData data = MarketData.builder()
                 .symbol("TCS")
                 .lastPrice(3300.0)
                 .previousClose(3300.0)
                 .build();
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("TCS", data));
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("TCS", data));
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
         List<EquityHoldings> results = portfolioCalculator.enrichHoldings(List.of(holding));
@@ -267,14 +389,14 @@ class PortfolioCalculatorTest {
                 org.mockito.Mockito.mock(com.portfolio.redis.session.CashSessionClock.class);
         when(clock.isCashOpen()).thenReturn(true);
         portfolioCalculator = new PortfolioCalculator(
-                marketDataService, marketCapMongoService, stockPriceMongoService, etfApiClient, Runnable::run, clock);
+                marketDataService, null, marketCapMongoService, stockPriceMongoService, null, null, etfApiClient, Runnable::run, clock);
 
         MarketData data = MarketData.builder()
                 .symbol("TCS")
                 .lastPrice(3300.0)
                 .previousClose(3300.0)
                 .build();
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("TCS", data));
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("TCS", data));
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 
         List<EquityHoldings> results = portfolioCalculator.enrichHoldings(List.of(holding));
@@ -308,7 +430,7 @@ class PortfolioCalculatorTest {
                 .lastPrice(260.0)
                 .previousClose(255.0)
                 .build();
-        when(marketDataService.getMarketData(anyList())).thenReturn(Map.of("JIOFIN", md));
+        when(marketDataService.getMarketData(anyList(), anyBoolean(), any())).thenReturn(Map.of("JIOFIN", md));
         when(marketDataService.getMarketCapData(anyList())).thenReturn(Collections.emptyMap());
         lenient().when(marketCapMongoService.getBySymbols(anyList())).thenReturn(Map.of());
 

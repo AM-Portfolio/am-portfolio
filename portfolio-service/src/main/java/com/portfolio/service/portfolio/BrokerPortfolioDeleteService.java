@@ -22,7 +22,8 @@ import java.util.stream.Collectors;
 /**
  * Synchronous broker-portfolio ops for HTTP + internal Trade callers:
  * ownership checks, delete (Mongo + caches + Kafka), and owner ID listing.
- * IDs come only from the caller (path / JWT / query); no hardcoded portfolio or user ids.
+ * IDs come only from the caller (path / JWT / query); no hardcoded portfolio or
+ * user ids.
  */
 @Service
 @Slf4j
@@ -31,27 +32,35 @@ public class BrokerPortfolioDeleteService {
     private static final String DELETE_SOURCE = "PORTFOLIO_HTTP_DELETE";
 
     private final PortfolioService portfolioService;
+    @Nullable
     private final PortfolioHoldingsRedisService holdingsRedisService;
+    @Nullable
     private final PortfolioSummaryRedisService summaryRedisService;
+    @Nullable
     private final PortfolioIntelligenceRedisService intelligenceRedisService;
     @Nullable
     private final PortfolioDeleteNotifier deleteNotifier;
+    @Nullable
+    private final com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService;
 
     public BrokerPortfolioDeleteService(
             PortfolioService portfolioService,
-            PortfolioHoldingsRedisService holdingsRedisService,
-            PortfolioSummaryRedisService summaryRedisService,
-            PortfolioIntelligenceRedisService intelligenceRedisService,
-            @Autowired(required = false) PortfolioDeleteNotifier deleteNotifier) {
+            @Autowired(required = false) PortfolioHoldingsRedisService holdingsRedisService,
+            @Autowired(required = false) PortfolioSummaryRedisService summaryRedisService,
+            @Autowired(required = false) PortfolioIntelligenceRedisService intelligenceRedisService,
+            @Autowired(required = false) PortfolioDeleteNotifier deleteNotifier,
+            @Autowired(required = false) com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService) {
         this.portfolioService = portfolioService;
         this.holdingsRedisService = holdingsRedisService;
         this.summaryRedisService = summaryRedisService;
         this.intelligenceRedisService = intelligenceRedisService;
         this.deleteNotifier = deleteNotifier;
+        this.cacheInvalidationService = cacheInvalidationService;
     }
 
     /**
-     * Portfolio UUIDs owned by {@code ownerId} — used by internal reconcile / orphan guards.
+     * Portfolio UUIDs owned by {@code ownerId} — used by internal reconcile /
+     * orphan guards.
      */
     public List<String> listPortfolioIdsForOwner(String ownerId) {
         if (ownerId == null || ownerId.isBlank()) {
@@ -72,6 +81,17 @@ public class BrokerPortfolioDeleteService {
     }
 
     /**
+     * Direct Mongo id first, then the name-based public id the list API returns.
+     */
+    private PortfolioModelV1 resolveOwnedPortfolio(UUID publicId, String ownerId) {
+        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(publicId);
+        if (portfolio != null) {
+            return portfolio;
+        }
+        return portfolioService.findByOwnerAndPublicId(ownerId, publicId);
+    }
+
+    /**
      * Ownership + broker-kind check used by internal verify and before delete.
      */
     public void assertOwnedBrokerPortfolio(String portfolioId, String ownerId) {
@@ -85,7 +105,7 @@ public class BrokerPortfolioDeleteService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid portfolioId");
         }
 
-        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
+        PortfolioModelV1 portfolio = resolveOwnedPortfolio(id, ownerId);
         if (portfolio == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Portfolio not found");
         }
@@ -106,38 +126,56 @@ public class BrokerPortfolioDeleteService {
     public void deleteOwnedPortfolio(String portfolioId, String ownerId) {
         assertOwnedBrokerPortfolio(portfolioId, ownerId);
         final UUID id = UUID.fromString(portfolioId);
-        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
+        PortfolioModelV1 portfolio = resolveOwnedPortfolio(id, ownerId);
         if (portfolio == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Portfolio not found");
         }
 
         String name = portfolio.getName();
         String idStr = id.toString();
+        String familyMemberId = portfolio.getFamilyMemberId();
 
-        portfolioService.deletePortfolioByIdAndOwner(idStr, ownerId);
-
-        holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
-        summaryRedisService.evictPortfolioSummary(ownerId, idStr);
-        if (name != null && !name.isBlank() && !name.equals(idStr)) {
-            holdingsRedisService.evictPortfolioHoldings(ownerId, name);
-            summaryRedisService.evictPortfolioSummary(ownerId, name);
+        if (!portfolioService.deleteByOwnerAndPublicId(ownerId, id)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Portfolio changed before deletion");
         }
-        intelligenceRedisService.evict(idStr);
-        intelligenceRedisService.evictAggregateForUser(ownerId);
+
+        // Phase 2.2 Sprint 1: Use centralized cache invalidation if available
+        if (cacheInvalidationService != null) {
+            cacheInvalidationService.invalidateAfterBookDelete(ownerId, idStr, name, familyMemberId);
+        } else {
+            if (holdingsRedisService != null)
+                holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
+            if (summaryRedisService != null)
+                summaryRedisService.evictPortfolioSummary(ownerId, idStr);
+            if (name != null && !name.isBlank() && !name.equals(idStr)) {
+                if (holdingsRedisService != null)
+                    holdingsRedisService.evictPortfolioHoldings(ownerId, name);
+                if (summaryRedisService != null)
+                    summaryRedisService.evictPortfolioSummary(ownerId, name);
+            }
+            if (intelligenceRedisService != null) {
+                intelligenceRedisService.evict(idStr);
+                intelligenceRedisService.evictAggregateForUser(ownerId);
+            }
+        }
 
         if (deleteNotifier != null) {
             deleteNotifier.notifyDeleted(ownerId, idStr, name, DELETE_SOURCE);
         } else {
-            log.warn("PortfolioDeleteNotifier unavailable — Mongo deleted but outbound DELETE not published portfolioId={}",
+            log.warn(
+                    "PortfolioDeleteNotifier unavailable — Mongo deleted but outbound DELETE not published portfolioId={}",
                     idStr);
         }
 
-        log.info("Broker portfolio deleted portfolioId={} ownerId={} name={}", idStr, ownerId, name);
+        log.info("Broker portfolio deleted portfolioId={} ownerId={} name={} (complete eviction={})",
+                idStr, ownerId, name, cacheInvalidationService != null);
     }
 
     /**
-     * Same as {@link #deleteOwnedPortfolio} but accepts Mongo string ids (UUID or ObjectId).
-     * Used when cascading soft-family deletes where books were created from document fan-out.
+     * Same as {@link #deleteOwnedPortfolio} but accepts Mongo string ids (UUID or
+     * ObjectId).
+     * Used when cascading soft-family deletes where books were created from
+     * document fan-out.
      */
     public void deleteOwnedPortfolioByDocumentId(String portfolioId, String ownerId) {
         if (ownerId == null || ownerId.isBlank()) {
@@ -177,25 +215,40 @@ public class BrokerPortfolioDeleteService {
 
         String name = portfolio.getName();
         String idStr = portfolio.getId() != null ? portfolio.getId().toString() : portfolioId;
+        String familyMemberId = portfolio.getFamilyMemberId();
 
+        // Phase 2.1 Sprint 1: Hard delete Mongo first
         portfolioService.deletePortfolioByIdAndOwner(idStr, ownerId);
 
-        holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
-        summaryRedisService.evictPortfolioSummary(ownerId, idStr);
-        if (name != null && !name.isBlank() && !name.equals(idStr)) {
-            holdingsRedisService.evictPortfolioHoldings(ownerId, name);
-            summaryRedisService.evictPortfolioSummary(ownerId, name);
+        // Phase 2.2 Sprint 1: Use centralized cache invalidation if available
+        if (cacheInvalidationService != null) {
+            cacheInvalidationService.invalidateAfterBookDelete(ownerId, idStr, name, familyMemberId);
+        } else {
+            if (holdingsRedisService != null)
+                holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
+            if (summaryRedisService != null)
+                summaryRedisService.evictPortfolioSummary(ownerId, idStr);
+            if (name != null && !name.isBlank() && !name.equals(idStr)) {
+                if (holdingsRedisService != null)
+                    holdingsRedisService.evictPortfolioHoldings(ownerId, name);
+                if (summaryRedisService != null)
+                    summaryRedisService.evictPortfolioSummary(ownerId, name);
+            }
+            if (intelligenceRedisService != null) {
+                intelligenceRedisService.evict(idStr);
+                intelligenceRedisService.evictAggregateForUser(ownerId);
+            }
         }
-        intelligenceRedisService.evict(idStr);
-        intelligenceRedisService.evictAggregateForUser(ownerId);
 
         if (deleteNotifier != null) {
             deleteNotifier.notifyDeleted(ownerId, idStr, name, DELETE_SOURCE);
         } else {
-            log.warn("PortfolioDeleteNotifier unavailable — Mongo deleted but outbound DELETE not published portfolioId={}",
+            log.warn(
+                    "PortfolioDeleteNotifier unavailable — Mongo deleted but outbound DELETE not published portfolioId={}",
                     idStr);
         }
 
-        log.info("Broker portfolio deleted (document id) portfolioId={} ownerId={} name={}", idStr, ownerId, name);
+        log.info("Broker portfolio deleted (document id) portfolioId={} ownerId={} name={} (complete eviction={})",
+                idStr, ownerId, name, cacheInvalidationService != null);
     }
 }

@@ -118,6 +118,28 @@ class MarketDataServicePriorCloseRepairTest {
     }
 
     @Test
+    void repairWrongDistinctPreviousClose_fixesStaleReliancePriorLikeLiveLtp() {
+        // Production: Kafka idle → Mongo/Redis previousClose stuck at 1373.9 while LTP is live.
+        // Authentic prior (live-ltp) is 1349.1 → day% must use that baseline.
+        MarketData live = MarketData.builder()
+                .symbol("RELIANCE")
+                .lastPrice(1335.7)
+                .previousClose(1373.9)
+                .build();
+        Map<String, MarketData> result = new java.util.HashMap<>();
+        result.put("RELIANCE", live);
+        when(marketDataApiClient.getHistoricalData(any())).thenReturn(Mono.just(histWrapper(
+                "RELIANCE",
+                List.of(1349.1, 1335.7, 1335.7))));
+
+        marketDataService.repairWrongDistinctPreviousClose(result);
+
+        assertEquals(1349.1, result.get("RELIANCE").getPreviousClose());
+        double dayPct = (1335.7 - 1349.1) / 1349.1 * 100.0;
+        assertEquals(-0.99, Math.round(dayPct * 100.0) / 100.0, 0.02);
+    }
+
+    @Test
     void reconcilePreviousCloseFromCache_fixesWrongButDistinctVendorPrev() {
         MarketData collapsed = MarketData.builder()
                 .symbol("TCS")

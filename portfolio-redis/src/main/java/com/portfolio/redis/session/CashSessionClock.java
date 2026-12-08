@@ -24,4 +24,11 @@ public interface CashSessionClock {
      * Walks calendar timings; weekday fallback if calendar unavailable.
      */
     LocalDate priorSessionDate();
+
+    /**
+     * NSE session that a quote stamped at {@code quoteTimeIst} belongs to (the latest session that had
+     * started by then), then the session right before it. Used to validate a tick's previousClose date.
+     * Caller must pass an IST-zoned time; the result is a pure calendar date in IST.
+     */
+    LocalDate priorSessionDateAt(java.time.ZonedDateTime quoteTimeIst);
 }

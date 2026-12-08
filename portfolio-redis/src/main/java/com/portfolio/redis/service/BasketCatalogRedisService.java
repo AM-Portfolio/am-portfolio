@@ -24,7 +24,7 @@ public class BasketCatalogRedisService {
     @Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 
-    @Value("${spring.data.redis.basket-catalog.key-prefix:basket:catalog:}")
+    @Value("${spring.data.redis.basket-catalog.key-prefix:${REDIS_KEY_PREFIX:portfolio:}basket:catalog:}")
     private String keyPrefix;
 
     @Value("${spring.data.redis.basket-catalog.ttl:3600}")

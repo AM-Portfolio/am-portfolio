@@ -9,13 +9,33 @@ class HoldingInstrumentClassifierTest {
     @Test
     void infSchemeIsEtfOrScheme_sectorMf_mfDematIsMutualFundUnlessListedTicker() {
         assertTrue(HoldingInstrumentClassifier.looksLikeEtfOrScheme("INF277KA1976", "INF277KA1976"));
-        assertTrue(HoldingInstrumentClassifier.looksLikeEtfSymbol("INF277"));
+        assertTrue(HoldingInstrumentClassifier.looksLikeEtfSymbol("INF277KA1976"));
         assertTrue(HoldingInstrumentClassifier.isSchemeMfIsin("INF277KA1976"));
+        // Cash equity tickers that merely start with INF must never be treated as scheme MF.
+        assertFalse(HoldingInstrumentClassifier.isSchemeMfIsin("INFY"));
+        assertFalse(HoldingInstrumentClassifier.looksLikeEtfSymbol("INFY"));
+        assertFalse(HoldingInstrumentClassifier.isSchemeMfIsin("INF277"));
+        assertEquals(
+                "Information Technology",
+                HoldingInstrumentClassifier.resolveSector(
+                        "Information Technology", "INFY", "INE009A01021", "LIVE", "equity", "Infosys"));
+        assertEquals(
+                HoldingInstrumentClassifier.PRODUCT_EQUITY,
+                HoldingInstrumentClassifier.productClass(
+                        "equity", "INFY", "INE009A01021", "LIVE", "Infosys Limited"));
+        // mutual_fund_demat tag alone must not force INFY into Mutual Funds.
+        assertEquals(
+                HoldingInstrumentClassifier.PRODUCT_EQUITY,
+                HoldingInstrumentClassifier.productClass(
+                        "mutual_fund_demat", "INFY", "INE009A01021", "LIVE", "Infosys Limited"));
+        // Blank sticky sector + INFY ticker must not invent Mutual Funds from the INF prefix.
+        assertNull(HoldingInstrumentClassifier.resolveSector(
+                null, "INFY", "INE009A01021", "LIVE", "equity", "Infosys Limited"));
         assertEquals(
                 HoldingInstrumentClassifier.SECTOR_MUTUAL_FUND,
                 HoldingInstrumentClassifier.resolveSector(null, "INF277KA1976", "INF277KA1976", "LIVE"));
         assertEquals(
-                HoldingInstrumentClassifier.PRODUCT_ETF,
+                HoldingInstrumentClassifier.PRODUCT_MUTUAL_FUND,
                 HoldingInstrumentClassifier.productClass("INF277KA1976", "INF277KA1976", "LIVE"));
         assertEquals(
                 HoldingInstrumentClassifier.PRODUCT_MUTUAL_FUND,
@@ -121,6 +141,35 @@ class HoldingInstrumentClassifierTest {
         assertTrue(HoldingInstrumentClassifier.isMissingSector("Unknown"));
         assertTrue(HoldingInstrumentClassifier.isMissingSector(null));
         assertFalse(HoldingInstrumentClassifier.isMissingSector("Information Technology"));
+    }
+
+    @Test
+    void equityTickerDropsPoisonedStickyEtfSector() {
+        assertNull(HoldingInstrumentClassifier.resolveSector(
+                HoldingInstrumentClassifier.SECTOR_ETF,
+                "TCS",
+                "INE467B01029",
+                "LIVE",
+                "equity",
+                "Tata Consultancy Services Limited"));
+        assertEquals(
+                "Information Technology",
+                HoldingInstrumentClassifier.resolveSector(
+                        "Information Technology",
+                        "TCS",
+                        "INE467B01029",
+                        "LIVE",
+                        "equity",
+                        "Tata Consultancy Services Limited"));
+        assertEquals(
+                HoldingInstrumentClassifier.SECTOR_ETF,
+                HoldingInstrumentClassifier.resolveSector(
+                        HoldingInstrumentClassifier.SECTOR_ETF,
+                        "NIFTYBEES",
+                        "INF204KB14I2",
+                        "LIVE",
+                        "mutual_fund_demat",
+                        "NIPPON INDIA ETF NIFTY 50 BEES"));
     }
 
     @Test

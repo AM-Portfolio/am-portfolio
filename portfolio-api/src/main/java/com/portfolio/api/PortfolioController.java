@@ -94,12 +94,16 @@ public class PortfolioController {
     private final SnapshotCatchUpService snapshotCatchUpService;
     private final PortfolioHistoryJobService portfolioHistoryJobService;
     private final PortfolioIntradayService portfolioIntradayService;
+    @org.springframework.lang.Nullable
     private final ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
     private final PortfolioEquitySymbolNormalizer portfolioEquitySymbolNormalizer;
     private final NewUserPortfolioFallbackService newUserPortfolioFallbackService;
     private final PortfolioOwnerAssert portfolioOwnerAssert;
+    @org.springframework.lang.Nullable
     private final PortfolioHoldingsRedisService portfolioHoldingsRedisService;
+    @org.springframework.lang.Nullable
     private final PortfolioSummaryRedisService portfolioSummaryRedisService;
+    @org.springframework.lang.Nullable
     private final PortfolioIntelligenceRedisService portfolioIntelligenceRedisService;
     private final AggregatePortfolioLoader aggregatePortfolioLoader;
     private final BrokerPortfolioDeleteService brokerPortfolioDeleteService;
@@ -112,10 +116,7 @@ public class PortfolioController {
     @Value("${app.jwt.internal-secret}")
     private String internalSecret;
 
-    @Operation(
-            summary = "Accounts hub",
-            description = "Identity + demat/MF directory + NPS meta + per-broker portfolio amounts for dashboard",
-            operationId = "getAccountsHub")
+    @Operation(summary = "Accounts hub", description = "Identity + demat/MF directory + NPS meta + per-broker portfolio amounts for dashboard", operationId = "getAccountsHub")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Accounts hub payload"),
             @ApiResponse(responseCode = "401", description = "Unauthenticated")
@@ -183,10 +184,7 @@ public class PortfolioController {
                 body != null ? body.getEmail() : null));
     }
 
-    @Operation(
-            summary = "Delete soft family member",
-            description = "Cascade-deletes tagged broker portfolios, CAS/NPS imports for that persona, then the member. Primary books untouched.",
-            operationId = "deleteFamilyMember")
+    @Operation(summary = "Delete soft family member", description = "Cascade-deletes tagged broker portfolios, CAS/NPS imports for that persona, then the member. Primary books untouched.", operationId = "deleteFamilyMember")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "204", description = "Deleted"),
             @ApiResponse(responseCode = "404", description = "Not found or not owned")
@@ -281,7 +279,8 @@ public class PortfolioController {
     public ResponseEntity<List<IntradayDataPoint>> getAllPortfoliosIntraday(
             @RequestParam(required = false) String persona) {
         String userId = UserContext.getUserIdOrThrow();
-        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId, null);
+        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
+                null);
         String traceId = MDC.get("traceId");
         log.info("[Intraday] Request for all portfolios, user={}, persona={}, traceId={}",
                 res.userId(), persona, traceId);
@@ -293,7 +292,8 @@ public class PortfolioController {
     public ResponseEntity<List<IntradayDataPoint>> getPortfolioIntraday(
             @PathVariable String portfolioId) {
         String userId = UserContext.getUserIdOrThrow();
-        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId, portfolioId);
+        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
+                portfolioId);
         String traceId = MDC.get("traceId");
         log.info("[Intraday] Request for portfolio={}, user={}, traceId={}", res.portfolioId(), res.userId(), traceId);
         return ResponseEntity.ok(portfolioIntradayService.getIntraday(res.userId(), res.portfolioId()));
@@ -323,10 +323,7 @@ public class PortfolioController {
         }
     }
 
-    @Operation(
-            summary = "Replace one asset-class list",
-            description = "Replaces bonds, commodities, or cash holdings on a BROKER portfolio. Equities and other classes are unchanged.",
-            operationId = "replaceAssetClassList")
+    @Operation(summary = "Replace one asset-class list", description = "Replaces bonds, commodities, or cash holdings on a BROKER portfolio. Equities and other classes are unchanged.", operationId = "replaceAssetClassList")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Class list updated"),
             @ApiResponse(responseCode = "400", description = "Invalid request"),
@@ -347,12 +344,17 @@ public class PortfolioController {
                     assetClass,
                     request != null ? request.getItems() : List.of());
             String pid = saved.getId() != null ? saved.getId().toString() : portfolioId;
-            portfolioHoldingsRedisService.evictPortfolioHoldings(userId, pid);
-            portfolioSummaryRedisService.evictPortfolioSummary(userId, pid);
-            portfolioIntelligenceRedisService.evict(pid);
-            portfolioIntelligenceRedisService.evictAggregateForUser(userId);
+            if (portfolioHoldingsRedisService != null)
+                portfolioHoldingsRedisService.evictPortfolioHoldings(userId, pid);
+            if (portfolioSummaryRedisService != null)
+                portfolioSummaryRedisService.evictPortfolioSummary(userId, pid);
+            if (portfolioIntelligenceRedisService != null) {
+                portfolioIntelligenceRedisService.evict(pid);
+                portfolioIntelligenceRedisService.evictAggregateForUser(userId);
+            }
             aggregatePortfolioLoader.evict(userId);
-            activeMarketSymbolPublisher.publishFromPortfolio(saved);
+            if (activeMarketSymbolPublisher != null)
+                activeMarketSymbolPublisher.publishFromPortfolio(saved);
             int count = switch (assetClass == null ? "" : assetClass.trim().toLowerCase()) {
                 case "bonds" -> saved.getBonds() != null ? saved.getBonds().size() : 0;
                 case "commodities" -> saved.getCommodities() != null ? saved.getCommodities().size() : 0;
@@ -437,10 +439,7 @@ public class PortfolioController {
         return ResponseEntity.noContent().build();
     }
 
-    @Operation(
-            summary = "Delete a broker portfolio",
-            description = "Hard-deletes the caller's portfolio from Mongo, evicts caches, and publishes action=DELETE on am-portfolio-update so analysis and trade clear. Path portfolioId + JWT owner only.",
-            operationId = "deletePortfolio")
+    @Operation(summary = "Delete a broker portfolio", description = "Hard-deletes the caller's portfolio from Mongo, evicts caches, and publishes action=DELETE on am-portfolio-update so analysis and trade clear. Path portfolioId + JWT owner only.", operationId = "deletePortfolio")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "204", description = "Portfolio deleted"),
             @ApiResponse(responseCode = "400", description = "Invalid portfolio ID"),
@@ -457,8 +456,36 @@ public class PortfolioController {
     }
 
     /**
+     * Internal personal DEMO ensure — called by am-trade-management so trade inject
+     * uses the same UUID as am-portfolio's personal DEMO clone (not the shared
+     * template).
+     * Declared before {@code /internal/{portfolioId}} so {@code demo} is not
+     * captured as a path var.
+     */
+    @Hidden
+    @Operation(summary = "Ensure personal DEMO portfolio (internal)", operationId = "ensurePersonalDemoInternal")
+    @GetMapping("/internal/demo")
+    public ResponseEntity<Map<String, String>> ensurePersonalDemoInternal(
+            @RequestParam String ownerId,
+            @RequestHeader(value = "X-Internal-Secret", required = false) String secret) {
+        if (secret == null || !internalSecret.equals(secret)) {
+            log.warn("Unauthorized internal demo ensure attempt rejected ownerId={}", ownerId);
+            return ResponseEntity.status(403).build();
+        }
+        if (ownerId == null || ownerId.isBlank()) {
+            return ResponseEntity.badRequest().build();
+        }
+        PortfolioModelV1 demo = newUserPortfolioFallbackService.ensurePersonalDemoLifecycle(ownerId);
+        if (demo == null || demo.getId() == null) {
+            return ResponseEntity.noContent().build();
+        }
+        return ResponseEntity.ok(Map.of("portfolioId", demo.getId().toString()));
+    }
+
+    /**
      * Internal live portfolio IDs — called by am-analysis orphan guard / reconcile.
-     * Declared before {@code /internal/{portfolioId}} so {@code ids} is never captured as a path var.
+     * Declared before {@code /internal/{portfolioId}} so {@code ids} is never
+     * captured as a path var.
      */
     @Hidden
     @Operation(summary = "List portfolio IDs for owner (internal)", operationId = "listPortfolioIdsInternal")
@@ -478,7 +505,8 @@ public class PortfolioController {
     }
 
     /**
-     * Internal ownership check — called by am-trade-management before lazy local stub create.
+     * Internal ownership check — called by am-trade-management before lazy local
+     * stub create.
      */
     @Hidden
     @Operation(summary = "Verify broker portfolio ownership (internal)", operationId = "verifyPortfolioInternal")
@@ -504,7 +532,8 @@ public class PortfolioController {
 
     /**
      * Internal broker delete — called by am-trade-management so Trade→Portfolio
-     * delete is synchronous Mongo+cache+Kafka instead of fire-and-forget Kafka alone.
+     * delete is synchronous Mongo+cache+Kafka instead of fire-and-forget Kafka
+     * alone.
      */
     @Hidden
     @Operation(summary = "Delete broker portfolio (internal)", operationId = "deletePortfolioInternal")
@@ -526,11 +555,15 @@ public class PortfolioController {
     }
 
     /**
-     * Internal sync endpoint — called by am-trade-management when a portfolio is created or updated in trade.
-     * This upserts the portfolio into am-portfolio's database so the user can see it in the Portfolio portal.
+     * Internal sync endpoint — called by am-trade-management when a portfolio is
+     * created or updated in trade.
+     * This upserts the portfolio into am-portfolio's database so the user can see
+     * it in the Portfolio portal.
      * Uses the internal JWT secret to authenticate (service-to-service call).
      *
-     * <p>This provides a reliable, synchronous alternative to Kafka for the trade → portfolio direction.
+     * <p>
+     * This provides a reliable, synchronous alternative to Kafka for the trade →
+     * portfolio direction.
      */
     @Hidden
     @Operation(summary = "Sync portfolio from trade management (internal)", description = "Upserts a portfolio received from am-trade-management into the portfolio database. Service-to-service call.", operationId = "syncPortfolioFromTrade")
@@ -564,13 +597,18 @@ public class PortfolioController {
 
             PortfolioModelV1 saved = portfolioService.updateTradePortfolio(portfolioModel);
             if (saved != null) {
-                activeMarketSymbolPublisher.publishFromPortfolio(saved);
+                if (activeMarketSymbolPublisher != null)
+                    activeMarketSymbolPublisher.publishFromPortfolio(saved);
                 String portfolioId = saved.getId() != null ? saved.getId().toString() : null;
                 if (portfolioId != null && saved.getOwner() != null) {
-                    portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);
-                    portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
-                    portfolioIntelligenceRedisService.evict(portfolioId);
-                    portfolioIntelligenceRedisService.evictAggregateForUser(saved.getOwner());
+                    if (portfolioHoldingsRedisService != null)
+                        portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);
+                    if (portfolioSummaryRedisService != null)
+                        portfolioSummaryRedisService.evictPortfolioSummary(saved.getOwner(), portfolioId);
+                    if (portfolioIntelligenceRedisService != null) {
+                        portfolioIntelligenceRedisService.evict(portfolioId);
+                        portfolioIntelligenceRedisService.evictAggregateForUser(saved.getOwner());
+                    }
                     aggregatePortfolioLoader.evict(saved.getOwner());
                 }
                 HistoryJobMode mode = (!brokerExisted && otherBrokers)
@@ -585,16 +623,14 @@ public class PortfolioController {
                     }
                 }
             }
-            log.info("PortfolioController - syncPortfolioFromTrade: saved portfolioId={}", saved != null ? saved.getId() : "null");
+            log.info("PortfolioController - syncPortfolioFromTrade: saved portfolioId={}",
+                    saved != null ? saved.getId() : "null");
             return ResponseEntity.ok(saved);
         } catch (Exception e) {
             log.error("PortfolioController - syncPortfolioFromTrade failed: {}", e.getMessage(), e);
             return ResponseEntity.internalServerError().build();
         }
     }
-
-
-
 
     @Operation(summary = "Trigger snapshot", description = "Manually triggers the end of day portfolio snapshot generation. Returns immediately — job runs in the background.", operationId = "triggerSnapshot")
     @ApiResponses(value = {
@@ -604,7 +640,8 @@ public class PortfolioController {
     public ResponseEntity<String> triggerSnapshot() {
         log.info("PortfolioController - triggerSnapshot called manually via API");
         portfolioHistoryScheduler.runEndOfDayJobAsync();
-        return ResponseEntity.accepted().body("Snapshot job accepted. Running in background — check server logs for progress.");
+        return ResponseEntity.accepted()
+                .body("Snapshot job accepted. Running in background — check server logs for progress.");
     }
 
     @Hidden
@@ -617,8 +654,8 @@ public class PortfolioController {
             @RequestParam(required = false) String interval) {
         String userId = UserContext.getUserIdOrThrow();
 
-        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId, portfolioId);
-
+        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
+                portfolioId);
 
         log.info(
                 "PortfolioController - getPortfolioAnalysis called - Portfolio: {}, User: {}, Page: {}, Size: {}, Interval: {}",
@@ -655,32 +692,35 @@ public class PortfolioController {
             @RequestParam(required = false) Integer page,
             @RequestParam(required = false) Integer size,
             @RequestParam(required = false) String interval,
-            @Parameter(description = "All-books scope: you, household, or a family member id")
-            @RequestParam(required = false) String persona) {
+            @Parameter(description = "All-books scope: you, household, or a family member id") @RequestParam(required = false) String persona) {
         String userId = UserContext.getUserIdOrThrow();
 
-        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId, portfolioId);
-
+        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
+                portfolioId);
 
         log.info(
                 "PortfolioController - getPortfolioSummary called - User: {}, Portfolio: {}, Page: {}, Size: {}, Interval: {}, Persona: {}",
-                res.userId(), res.portfolioId() != null ? res.portfolioId() : "all", page, size, interval != null ? interval : "null", persona);
+                res.userId(), res.portfolioId() != null ? res.portfolioId() : "all", page, size,
+                interval != null ? interval : "null", persona);
 
         try {
             TimeInterval timeInterval = TimeInterval.fromCode(interval);
             PortfolioSummaryV1 portfolioSummary;
 
-            if (res.portfolioId() != null && !res.portfolioId().trim().isEmpty() && !res.portfolioId().equals(res.userId())) {
+            if (res.portfolioId() != null && !res.portfolioId().trim().isEmpty()
+                    && !res.portfolioId().equals(res.userId())) {
                 // Filter by specific portfolio
                 log.info("PortfolioController - getPortfolioSummary - Filtering by portfolio: {}", res.portfolioId());
-                portfolioSummary = portfolioDashboardService.overviewPortfolio(res.userId(), res.portfolioId(), timeInterval);
+                portfolioSummary = portfolioDashboardService.overviewPortfolio(res.userId(), res.portfolioId(),
+                        timeInterval);
             } else {
                 // Get summary for all portfolios
                 portfolioSummary = portfolioDashboardService.overviewPortfolio(res.userId(), timeInterval, persona);
             }
 
             if (portfolioSummary == null) {
-                log.info("PortfolioController - getPortfolioSummary - No summary found for user: {} and portfolio: {}. Returning empty state.",
+                log.info(
+                        "PortfolioController - getPortfolioSummary - No summary found for user: {} and portfolio: {}. Returning empty state.",
                         res.userId(), res.portfolioId() != null ? res.portfolioId() : "all");
                 return ResponseEntity.ok(PortfolioSummaryV1.empty());
             }
@@ -706,25 +746,25 @@ public class PortfolioController {
             @RequestParam(required = false) Integer page,
             @RequestParam(required = false) Integer size,
             @RequestParam(required = false) String interval,
-            @Parameter(description = "Optional CAS asset class filter: equity|mutual_fund_demat|debt|mutual_fund_folio")
-            @RequestParam(required = false) String assetClass,
-            @Parameter(description = "All-books scope: you, household, or a family member id")
-            @RequestParam(required = false) String persona) {
+            @Parameter(description = "Optional CAS asset class filter: equity|mutual_fund_demat|debt|mutual_fund_folio") @RequestParam(required = false) String assetClass,
+            @Parameter(description = "All-books scope: you, household, or a family member id") @RequestParam(required = false) String persona) {
         String userId = UserContext.getUserIdOrThrow();
 
-        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId, portfolioId);
-
+        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
+                portfolioId);
 
         log.info(
                 "PortfolioController - getPortfolioHoldings called - User: {}, Portfolio: {}, Page: {}, Size: {}, Interval: {}, assetClass: {}",
-                res.userId(), res.portfolioId() != null ? res.portfolioId() : "all", page, size, interval != null ? interval : "null",
+                res.userId(), res.portfolioId() != null ? res.portfolioId() : "all", page, size,
+                interval != null ? interval : "null",
                 assetClass);
 
         try {
             TimeInterval timeInterval = TimeInterval.fromCode(interval);
             PortfolioHoldings portfolioHoldings;
 
-            if (res.portfolioId() != null && !res.portfolioId().trim().isEmpty() && !res.portfolioId().equals(res.userId())) {
+            if (res.portfolioId() != null && !res.portfolioId().trim().isEmpty()
+                    && !res.portfolioId().equals(res.userId())) {
                 // Filter by specific portfolio
                 log.info("PortfolioController - getPortfolioHoldings - Filtering by portfolio: {}", res.portfolioId());
                 portfolioHoldings = portfolioDashboardService.getPortfolioHoldings(
@@ -762,15 +802,18 @@ public class PortfolioController {
             @RequestParam(required = false, defaultValue = "1M") String timeFrame,
             @RequestParam(required = false) String persona) {
         String userId = UserContext.getUserIdOrThrow();
-        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId, null);
+        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
+                null);
         log.info("PortfolioController - getPortfolioHistory called - User: {}, TimeFrame: {}, persona: {}",
                 res.userId(), timeFrame, persona);
 
-        List<PortfolioSnapshotModel> history = portfolioSnapshotService.getHistory(res.userId(), res.portfolioId(), timeFrame);
+        List<PortfolioSnapshotModel> history = portfolioSnapshotService.getHistory(res.userId(), res.portfolioId(),
+                timeFrame);
         if (history == null) {
             history = Collections.emptyList();
         }
-        // persona is accepted for API parity with summary/intraday; aggregate snapshots are household-level today.
+        // persona is accepted for API parity with summary/intraday; aggregate snapshots
+        // are household-level today.
         return ResponseEntity.ok(toHistoryResponse(res.userId(), history));
     }
 
@@ -784,10 +827,13 @@ public class PortfolioController {
             @PathVariable String portfolioId,
             @RequestParam(required = false, defaultValue = "1M") String timeFrame) {
         String userId = UserContext.getUserIdOrThrow();
-        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId, portfolioId);
-        log.info("PortfolioController - getSpecificPortfolioHistory called - User: {}, Portfolio: {}, TimeFrame: {}", res.userId(), res.portfolioId(), timeFrame);
+        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
+                portfolioId);
+        log.info("PortfolioController - getSpecificPortfolioHistory called - User: {}, Portfolio: {}, TimeFrame: {}",
+                res.userId(), res.portfolioId(), timeFrame);
 
-        List<PortfolioSnapshotModel> history = portfolioSnapshotService.getHistory(res.userId(), res.portfolioId(), timeFrame);
+        List<PortfolioSnapshotModel> history = portfolioSnapshotService.getHistory(res.userId(), res.portfolioId(),
+                timeFrame);
         if (history == null) {
             history = Collections.emptyList();
         }
@@ -798,7 +844,8 @@ public class PortfolioController {
     @GetMapping("/history/status")
     public ResponseEntity<PortfolioHistoryStatusResponse> getPortfolioHistoryStatus() {
         String userId = UserContext.getUserIdOrThrow();
-        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId, null);
+        NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
+                null);
         return ResponseEntity.ok(portfolioHistoryJobService.getStatus(res.userId()));
     }
 
@@ -835,8 +882,10 @@ public class PortfolioController {
     }
 
     /**
-     * DEV/ADMIN ONLY — Directly triggers historical snapshot catch-up for any given userId.
-     * Usage: POST /v1/portfolios/dev/trigger-catchup?userId=…&mode=FULL&targetPortfolioId=…
+     * DEV/ADMIN ONLY — Directly triggers historical snapshot catch-up for any given
+     * userId.
+     * Usage: POST
+     * /v1/portfolios/dev/trigger-catchup?userId=…&mode=FULL&targetPortfolioId=…
      * mode defaults to FULL (rebuild); GAP only fills missing calendar days.
      */
     @Hidden
@@ -864,7 +913,8 @@ public class PortfolioController {
     /**
      * DEV/ADMIN ONLY — Hidden from Swagger.
      * Triggers manual EOD snapshot for today or a specific date.
-     * Usage: POST /v1/portfolios/dev/trigger-snapshot?userId=sahim99&date=2026-07-28
+     * Usage: POST
+     * /v1/portfolios/dev/trigger-snapshot?userId=sahim99&date=2026-07-28
      */
     @Hidden
     @PostMapping("/dev/trigger-snapshot")
@@ -916,9 +966,9 @@ public class PortfolioController {
         }
         log.info("[DEV] Delete snapshot trigger for userId={} date={}", userId, date);
         portfolioSnapshotService.deleteSnapshot(userId, date);
-        return ResponseEntity.ok("Snapshot for userId=" + userId + " on date=" + date + " has been successfully deleted. You can now use the trigger-catchup endpoint to rebuild it.");
+        return ResponseEntity.ok("Snapshot for userId=" + userId + " on date=" + date
+                + " has been successfully deleted. You can now use the trigger-catchup endpoint to rebuild it.");
     }
-
 
     /**
      * DEV/ADMIN ONLY — Hidden from Swagger.
@@ -947,7 +997,8 @@ public class PortfolioController {
     }
 
     /**
-     * DEV/ADMIN ONLY — Re-normalize equity symbols (ISIN → ticker) for stored portfolios.
+     * DEV/ADMIN ONLY — Re-normalize equity symbols (ISIN → ticker) for stored
+     * portfolios.
      * Usage: POST /v1/portfolios/dev/normalize-symbols?userId=optional-user-id
      */
     @Hidden
@@ -997,17 +1048,23 @@ public class PortfolioController {
             if (owner != null && !owner.isBlank()) {
                 String portfolioId = portfolio.getId() != null ? portfolio.getId().toString() : null;
                 String portfolioName = portfolio.getName();
-                portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioId);
-                portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioId);
+                if (portfolioHoldingsRedisService != null)
+                    portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioId);
+                if (portfolioSummaryRedisService != null)
+                    portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioId);
                 if (portfolioName != null && !portfolioName.isBlank()
                         && (portfolioId == null || !portfolioName.equals(portfolioId))) {
-                    portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioName);
-                    portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioName);
+                    if (portfolioHoldingsRedisService != null)
+                        portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioName);
+                    if (portfolioSummaryRedisService != null)
+                        portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioName);
                 }
-                if (portfolioId != null) {
-                    portfolioIntelligenceRedisService.evict(portfolioId);
+                if (portfolioIntelligenceRedisService != null) {
+                    if (portfolioId != null) {
+                        portfolioIntelligenceRedisService.evict(portfolioId);
+                    }
+                    portfolioIntelligenceRedisService.evictAggregateForUser(owner);
                 }
-                portfolioIntelligenceRedisService.evictAggregateForUser(owner);
                 cachesEvicted++;
             }
         }
@@ -1017,7 +1074,8 @@ public class PortfolioController {
             portfolioHistoryJobService.enqueue(owner, HistoryJobMode.FULL, target);
         }
 
-        log.info("[DEV] Symbol normalization complete: portfoliosUpdated={}, equitiesNormalized={}, cachesEvicted={}, historyEnqueued={}",
+        log.info(
+                "[DEV] Symbol normalization complete: portfoliosUpdated={}, equitiesNormalized={}, cachesEvicted={}, historyEnqueued={}",
                 updatedPortfolios, normalizedEquities, cachesEvicted, ownersToRebuild.size());
         return ResponseEntity.ok(Map.of(
                 "portfoliosUpdated", updatedPortfolios,

@@ -3,13 +3,18 @@ package com.portfolio.mapper.holdings;
 import org.springframework.stereotype.Component;
 
 import com.am.common.amcommondata.model.asset.equity.EquityModel;
+import com.am.common.amcommondata.model.enums.BrokerType;
 import com.portfolio.model.portfolio.EquityHoldings;
 
 @Component
 public class EquityHoldingsMapper {
     public EquityHoldings toEquityHoldings(EquityModel equityModel) {
+        return toEquityHoldings(equityModel, null);
+    }
+
+    public EquityHoldings toEquityHoldings(EquityModel equityModel, BrokerType brokerType) {
         String normalizedSymbol = com.portfolio.model.util.SymbolResolver.normalize(equityModel.getSymbol());
-        boolean inventedCasCost = PortfolioHoldingsMapper.looksLikeInventedCasCost(equityModel);
+        boolean inventedCasCost = PortfolioHoldingsMapper.looksLikeInventedCasCost(equityModel, brokerType);
         Double avg = inventedCasCost ? null : equityModel.getAvgBuyingPrice();
         Double qty = equityModel.getQuantity();
         Double investmentCost = null;

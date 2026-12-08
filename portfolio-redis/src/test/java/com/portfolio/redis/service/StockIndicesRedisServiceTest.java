@@ -7,7 +7,9 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -24,6 +26,15 @@ class StockIndicesRedisServiceTest {
     @Mock private RedisTemplate<String, StockPriceCache> redisTemplate;
     @Mock private ValueOperations<String, StockPriceCache> valueOps;
     @InjectMocks private StockIndicesRedisService service;
+
+    @SuppressWarnings("unchecked")
+    private Cursor<String> cursorOf(String... keys) {
+        Iterator<String> it = List.of(keys).iterator();
+        Cursor<String> cursor = mock(Cursor.class);
+        lenient().when(cursor.hasNext()).thenAnswer(inv -> it.hasNext());
+        lenient().when(cursor.next()).thenAnswer(inv -> it.next());
+        return cursor;
+    }
 
     @BeforeEach void setUp() {
         ReflectionTestUtils.setField(service, "isRedisEnabled", true);
@@ -55,7 +66,8 @@ class StockIndicesRedisServiceTest {
     @Test void getHistoricalPrices_findsLatest() {
         StockPriceCache cache = StockPriceCache.builder().symbol("AAPL")
                 .timestamp(Instant.now()).closePrice(150.0).build();
-        when(redisTemplate.keys("hist:AAPL:*")).thenReturn(Set.of("hist:AAPL:2024-01-01"));
+        Cursor<String> cursor = cursorOf("hist:AAPL:2024-01-01");
+        when(redisTemplate.scan(any(ScanOptions.class))).thenReturn(cursor);
         when(valueOps.get("hist:AAPL:2024-01-01")).thenReturn(cache);
 
         List<StockPriceCache> result = service.getHistoricalPrices("AAPL",
@@ -64,18 +76,20 @@ class StockIndicesRedisServiceTest {
     }
 
     @Test void getHistoricalPrices_noKeys() {
-        lenient().when(redisTemplate.keys("hist:SYM:*")).thenReturn(Collections.emptySet());
+        Cursor<String> cursor = cursorOf();
+        lenient().when(redisTemplate.scan(any(ScanOptions.class))).thenReturn(cursor);
         assertTrue(service.getHistoricalPrices("SYM", LocalDateTime.now(), LocalDateTime.now()).isEmpty());
     }
 
     @Test void getHistoricalPrices_redisError() {
-        lenient().when(redisTemplate.keys(anyString())).thenThrow(new RuntimeException("error"));
+        lenient().when(redisTemplate.scan(any(ScanOptions.class))).thenThrow(new RuntimeException("error"));
         assertTrue(service.getHistoricalPrices("ERR", LocalDateTime.now(), LocalDateTime.now()).isEmpty());
     }
 
     @Test void getHistoricalPrices_nullTimestampSkipped() {
         StockPriceCache cache = StockPriceCache.builder().symbol("A").timestamp(null).build();
-        lenient().when(redisTemplate.keys("hist:A:*")).thenReturn(Set.of("hist:A:1"));
+        Cursor<String> cursor = cursorOf("hist:A:1");
+        lenient().when(redisTemplate.scan(any(ScanOptions.class))).thenReturn(cursor);
         lenient().when(valueOps.get("hist:A:1")).thenReturn(cache);
         assertTrue(service.getHistoricalPrices("A", LocalDateTime.now(), LocalDateTime.now()).isEmpty());
     }
@@ -83,16 +97,17 @@ class StockIndicesRedisServiceTest {
     @Test void deleteOldPrices_deletesOldEntries() {
         Instant old = Instant.parse("2020-01-01T00:00:00Z");
         StockPriceCache cache = StockPriceCache.builder().symbol("A").timestamp(old).build();
-        when(redisTemplate.keys("hist:A:*")).thenReturn(Set.of("hist:A:1"));
-        when(valueOps.get("hist:A:1")).thenReturn(cache);
-        when(redisTemplate.delete("hist:A:1")).thenReturn(true);
+        Cursor<String> cursor = cursorOf("hist:A:1");
+        when(redisTemplate.scan(any(ScanOptions.class))).thenReturn(cursor);
+        when(valueOps.multiGet(List.of("hist:A:1"))).thenReturn(List.of(cache));
+        when(redisTemplate.delete(List.of("hist:A:1"))).thenReturn(1L);
 
         service.deleteOldPrices("A", LocalDateTime.of(2025, 1, 1, 0, 0));
-        verify(redisTemplate).delete("hist:A:1");
+        verify(redisTemplate).delete(List.of("hist:A:1"));
     }
 
     @Test void deleteOldPrices_redisError_doesNotThrow() {
-        lenient().when(redisTemplate.keys(anyString())).thenThrow(new RuntimeException("err"));
+        lenient().when(redisTemplate.scan(any(ScanOptions.class))).thenThrow(new RuntimeException("err"));
         assertDoesNotThrow(() -> service.deleteOldPrices("A", LocalDateTime.now()));
     }
 

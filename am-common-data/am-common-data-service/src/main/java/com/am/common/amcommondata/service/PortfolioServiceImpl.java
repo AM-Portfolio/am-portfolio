@@ -218,6 +218,43 @@ public class PortfolioServiceImpl implements PortfolioService {
         .orElse(null);
     }
 
+    @Override
+    public PortfolioModelV1 findByOwnerAndPublicId(String ownerId, UUID publicId) {
+        PortfolioDocument document = findOwnedDocumentByPublicId(ownerId, publicId);
+        return document == null ? null : portfolioMapper.toModel(document);
+    }
+
+    @Override
+    @Transactional
+    public boolean deleteByOwnerAndPublicId(String ownerId, UUID publicId) {
+        PortfolioDocument document = findOwnedDocumentByPublicId(ownerId, publicId);
+        if (document == null) {
+            return false;
+        }
+        refuseDemoTemplateWrite(document.getId());
+        portfolioDocumentRepository.delete(document);
+        return true;
+    }
+
+    private PortfolioDocument findOwnedDocumentByPublicId(String ownerId, UUID publicId) {
+        if (ownerId == null || ownerId.isBlank() || publicId == null) {
+            return null;
+        }
+        List<PortfolioDocument> owned = portfolioDocumentRepository.findByOwner(ownerId);
+        if (owned == null) {
+            return null;
+        }
+        for (PortfolioDocument doc : owned) {
+            if (doc == null || doc.getId() == null) {
+                continue;
+            }
+            if (publicId.equals(portfolioMapper.toPublicId(doc.getId()))) {
+                return doc;
+            }
+        }
+        return null;
+    }
+
     @Transactional
     public PortfolioModelV1 updateTradePortfolio(PortfolioModelV1 portfolioModel) {
         String owner = portfolioModel.getOwner();
@@ -233,8 +270,9 @@ public class PortfolioServiceImpl implements PortfolioService {
         if (portfolioModel.getId() != null) {
             doc = portfolioDocumentRepository.findById(portfolioModel.getId().toString()).orElse(null);
         }
-
-        // Removed fallback to findByOwnerAndBrokerType to support multiple portfolios of the same broker type.
+        if (doc == null) {
+            doc = resolveExistingTradeIdentityDoc(portfolioModel);
+        }
 
         PortfolioKind incomingKind = portfolioModel.getPortfolioKind();
         if (doc != null) {
@@ -277,6 +315,80 @@ public class PortfolioServiceImpl implements PortfolioService {
         }
 
         return portfolioMapper.toModel(portfolioDocumentRepository.save(doc));
+    }
+
+    /**
+     * Trade sync normally targets a stable UUID. If that UUID drifts, fall back to the
+     * same logical broker identity rules used by document uploads instead of creating a
+     * same-name twin. We only do this when broker identity is safe to infer.
+     */
+    private PortfolioDocument resolveExistingTradeIdentityDoc(PortfolioModelV1 portfolioModel) {
+        if (portfolioModel == null || portfolioModel.getOwner() == null || portfolioModel.getBrokerType() == null) {
+            return null;
+        }
+        if (PortfolioKind.isPaper(portfolioModel.getPortfolioKind())) {
+            return null;
+        }
+
+        String owner = portfolioModel.getOwner();
+        BrokerType brokerType = portfolioModel.getBrokerType();
+        if (brokerType == BrokerType.GROW) {
+            brokerType = BrokerType.GROWW;
+        }
+        String targetFamilyId = blankToNull(portfolioModel.getFamilyMemberId());
+        String targetDematBoid = blankToNull(portfolioModel.getDematBoid());
+
+        List<PortfolioDocument> existingDocs;
+        if (brokerType == BrokerType.CAS_DEMAT) {
+            if (targetDematBoid == null) {
+                return null;
+            }
+            existingDocs = portfolioDocumentRepository.findByOwnerAndBrokerTypeAndDematBoid(
+                    owner, brokerType, targetDematBoid);
+        } else {
+            existingDocs = portfolioDocumentRepository.findByOwnerAndBrokerType(owner, brokerType);
+            if (brokerType == BrokerType.GROWW) {
+                List<PortfolioDocument> legacyGrow = portfolioDocumentRepository.findByOwnerAndBrokerType(
+                        owner, BrokerType.GROW);
+                if (legacyGrow != null && !legacyGrow.isEmpty()) {
+                    existingDocs = new ArrayList<>(existingDocs != null ? existingDocs : List.of());
+                    existingDocs.addAll(legacyGrow);
+                }
+            }
+        }
+
+        List<PortfolioDocument> brokerDocs = existingDocs == null ? List.of() : existingDocs.stream()
+                .filter(d -> d != null && PortfolioKind.isBroker(d.getPortfolioKind()))
+                .filter(d -> java.util.Objects.equals(blankToNull(d.getFamilyMemberId()), targetFamilyId))
+                .collect(Collectors.toList());
+        if (brokerType == BrokerType.CAS_DEMAT) {
+            brokerDocs = brokerDocs.stream()
+                    .filter(d -> java.util.Objects.equals(blankToNull(d.getDematBoid()), targetDematBoid))
+                    .collect(Collectors.toList());
+        }
+
+        Map<String, PortfolioDocument> uniqueById = new LinkedHashMap<>();
+        for (PortfolioDocument d : brokerDocs) {
+            if (d != null && d.getId() != null) {
+                uniqueById.putIfAbsent(d.getId(), d);
+            }
+        }
+        brokerDocs = new ArrayList<>(uniqueById.values());
+        if (brokerDocs.isEmpty()) {
+            return null;
+        }
+
+        PortfolioDocument survivor = pickSurvivorBrokerDoc(brokerDocs, portfolioModel.getId());
+        for (PortfolioDocument extra : brokerDocs) {
+            if (extra != null && survivor != null && extra.getId() != null
+                    && !extra.getId().equals(survivor.getId())) {
+                log.info("Cleaning duplicate trade-sync BROKER portfolio id={} name={} for owner={}",
+                        extra.getId(), extra.getName(), owner);
+                portfolioDocumentRepository.delete(extra);
+                notifyDuplicateRemoved(owner, extra);
+            }
+        }
+        return survivor;
     }
 
     private void applyTradeEquityDelta(PortfolioDocument existing, PortfolioModelV1 portfolioModel) {
@@ -855,11 +967,23 @@ public class PortfolioServiceImpl implements PortfolioService {
         }
         refuseDemoTemplateWrite(id);
 
+        UUID requestedPublicId = null;
+        try {
+            requestedPublicId = UUID.fromString(id);
+        } catch (IllegalArgumentException ignored) {
+            // Name or raw Mongo id — match those fields only.
+        }
+
         List<PortfolioDocument> portfolios = portfolioDocumentRepository.findByOwner(owner);
         for (PortfolioDocument portfolio : portfolios) {
-            if (id.equals(portfolio.getName()) || (portfolio.getId() != null && id.equals(portfolio.getId().toString()))) {
+            String rawId = portfolio.getId();
+            boolean rawMatch = id.equals(portfolio.getName()) || (rawId != null && id.equals(rawId));
+            boolean publicMatch = requestedPublicId != null
+                    && rawId != null
+                    && requestedPublicId.equals(portfolioMapper.toPublicId(rawId));
+            if (rawMatch || publicMatch) {
                 portfolioDocumentRepository.delete(portfolio);
-                log.info("Deleted portfolio with name/id: {} and owner: {}", id, owner);
+                log.info("Deleted portfolio with name/id: {} documentId={} owner: {}", id, rawId, owner);
                 return;
             }
         }
@@ -896,6 +1020,61 @@ public class PortfolioServiceImpl implements PortfolioService {
             portfolioDocumentRepository.save(doc);
             log.info("Soft-deleted portfolio id={} owner={} priorKind soft-set to DELETED", id, owner);
         });
+    }
+
+    @Override
+    @Transactional
+    public PortfolioModelV1 restoreSoftDeletedAsDemo(String id, String owner, PortfolioModelV1 template) {
+        if (id == null || owner == null) {
+            return null;
+        }
+        refuseDemoTemplateWrite(id);
+        PortfolioDocument doc = portfolioDocumentRepository.findById(id).orElse(null);
+        if (doc == null) {
+            return null;
+        }
+        if (!owner.equals(doc.getOwner())) {
+            log.warn("restoreSoftDeletedAsDemo refused: owner mismatch id={} expectedOwner={}", id, owner);
+            return null;
+        }
+        // Soft-delete-only: never rewrite an active BROKER/BASKET/PAPER/DEMO book.
+        if (doc.getPortfolioKind() != PortfolioKind.DELETED) {
+            log.warn("restoreSoftDeletedAsDemo refused: expected DELETED kind id={} kind={}",
+                    id, doc.getPortfolioKind());
+            return null;
+        }
+        if (template != null) {
+            PortfolioDocument fromTemplate = portfolioMapper.toDocument(template);
+            doc.setEquities(fromTemplate.getEquities());
+            doc.setMutualFunds(fromTemplate.getMutualFunds());
+            doc.setBonds(fromTemplate.getBonds());
+            doc.setCommodities(fromTemplate.getCommodities());
+            doc.setCash(fromTemplate.getCash());
+            doc.setNpsModels(fromTemplate.getNpsModels());
+            doc.setTotalValue(fromTemplate.getTotalValue());
+            doc.setInvestmentAmount(fromTemplate.getInvestmentAmount());
+            doc.setDescription(fromTemplate.getDescription());
+            doc.setCurrency(fromTemplate.getCurrency());
+            doc.setFundType(fromTemplate.getFundType());
+            doc.setPortfolioStatus(fromTemplate.getPortfolioStatus());
+        }
+        doc.setName("Demo Portfolio");
+        doc.setBrokerType(null);
+        doc.setPortfolioKind(PortfolioKind.DEMO);
+        try {
+            PortfolioDocument saved = portfolioDocumentRepository.save(doc);
+            log.info("Restored personal DEMO id={} owner={}", id, owner);
+            return portfolioMapper.toModel(saved);
+        } catch (DuplicateKeyException dup) {
+            // Unique (owner, DEMO) race: another personal DEMO already won — return that survivor.
+            List<PortfolioModelV1> existing = findByOwnerAndPortfolioKind(owner, PortfolioKind.DEMO);
+            if (!existing.isEmpty()) {
+                log.info("restoreSoftDeletedAsDemo DuplicateKey — using existing DEMO id={} owner={}",
+                        existing.get(0).getId(), owner);
+                return existing.get(0);
+            }
+            throw dup;
+        }
     }
 
     private void refuseDemoTemplateWrite(String portfolioId) {

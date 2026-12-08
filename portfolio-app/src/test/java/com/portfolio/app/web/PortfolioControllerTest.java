@@ -61,6 +61,9 @@ class PortfolioControllerTest {
     private PortfolioHistoryScheduler portfolioHistoryScheduler;
 
     @MockBean
+    private com.portfolio.service.scheduler.PortfolioHistoryJobService portfolioHistoryJobService;
+
+    @MockBean
     private PortfolioSnapshotService portfolioSnapshotService;
 
     @MockBean
@@ -95,6 +98,21 @@ class PortfolioControllerTest {
 
     @MockBean
     private com.portfolio.service.portfolio.BrokerPortfolioDeleteService brokerPortfolioDeleteService;
+
+    @MockBean
+    private com.portfolio.service.cas.CasImportService casImportService;
+
+    @MockBean
+    private com.portfolio.service.nps.NpsImportService npsImportService;
+
+    @MockBean
+    private com.portfolio.service.accounts.AccountsHubService accountsHubService;
+
+    @MockBean
+    private com.portfolio.service.family.FamilyMemberService familyMemberService;
+
+    @MockBean
+    private com.portfolio.service.family.FamilyMemberDeleteService familyMemberDeleteService;
 
     @AfterEach
     void tearDown() {

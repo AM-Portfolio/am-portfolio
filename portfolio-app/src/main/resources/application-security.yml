@@ -1,5 +1,7 @@
 # Loaded by am-security-lib when AM_SECURITY_ENABLED=true.
 # Kube probes hit /actuator/health/* without a JWT — must stay public.
+# Trade S2S (X-Internal-Secret) hits /v1/portfolios/internal/** and /sync —
+# must be public at Spring Security; the controller still enforces the secret.
 am:
   security:
     public-paths:
@@ -9,4 +11,6 @@ am:
       - "/swagger-ui/**"
       - "/v3/api-docs/**"
       - "/api-docs/**"
+      - "/v1/portfolios/internal/**"
+      - "/v1/portfolios/sync"
     proxy-name: "portfolio"
