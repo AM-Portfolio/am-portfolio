@@ -988,9 +988,12 @@ public class MarketDataService {
                         // and blocked am-market OHLC while Google had already moved.
                         isStale = tickTime.isBefore(LocalDateTime.now(IST).minusMinutes(2));
                     } else {
-                        // After market close, Kafka stops saving to Mongo at 15:30 IST, so today's
-                        // market-hours closing ticks (e.g. 15:29) are the valid closing prices.
-                        isStale = false;
+                        // After market close, only today's market-session closing ticks (09:15-15:30
+                        // IST)
+                        // or prior-day closing ticks with valid previousClose are usable; post-15:30
+                        // ticks
+                        // (e.g. 15:45 stale/polluted writes) must fall back to Market Data OHLC.
+                        isStale = !isUsableAfterHoursMongoDoc(doc);
                     }
                 }
                 if (isStale) {
@@ -1051,6 +1054,38 @@ public class MarketDataService {
         } catch (Exception e) {
             log.warn("[MarketData] MongoDB read failed: {}", e.getMessage());
         }
+    }
+
+    /**
+     * After cash market close, a Mongo {@code stock_prices_cache} entry is usable
+     * only if it has
+     * a positive {@code previousClose} and, when dated today (IST), its tick
+     * timestamp falls within
+     * cash market hours (09:15–15:30 IST). Post-15:30 writes (e.g., stale
+     * after-hours ticks) are
+     * rejected so callers fall back to live Market Data OHLC.
+     */
+    public static boolean isUsableAfterHoursMongoDoc(
+            com.am.common.amcommondata.document.price.StockPriceDocument doc) {
+        if (doc == null || doc.getPreviousClose() == null || doc.getPreviousClose() <= 0) {
+            return false;
+        }
+        LocalDateTime tickTime = doc.getUpdatedAt();
+        if (tickTime == null && doc.getTimestamp() != null) {
+            tickTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(doc.getTimestamp()), IST);
+        }
+        if (tickTime == null) {
+            return true;
+        }
+        LocalDate todayIst = LocalDate.now(IST);
+        if (tickTime.toLocalDate().equals(todayIst)) {
+            java.time.LocalTime t = tickTime.toLocalTime();
+            if (t.isBefore(java.time.LocalTime.of(9, 15))
+                    || t.isAfter(java.time.LocalTime.of(16, 0))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

@@ -603,7 +603,8 @@ public class PortfolioCalculator {
                         ? priceDoc.getPreviousClose()
                         : null;
                 boolean mongoComplete = mongoLast != null && mongoPrev != null
-                        && MarketDataService.isDistinctPrior(mongoPrev, mongoLast);
+                        && MarketDataService.isDistinctPrior(mongoPrev, mongoLast)
+                        && (isCashOpen() || MarketDataService.isUsableAfterHoursMongoDoc(priceDoc));
                 if (!isCashOpen() && mongoComplete) {
                     currentPrice = mongoLast;
                     previousClosePrice = mongoPrev;

@@ -156,11 +156,55 @@ class StockPriceUpdateConsumerServiceTest {
     @Test
     void afterMarketHours_skipsMongoSaveAll() {
         when(clock.isCashOpen()).thenReturn(false);
+        // Tick time at 18:00 IST (after market close) must not overwrite Mongo.
+        long afterCloseEpoch = ZonedDateTime.of(2026, 12, 2, 18, 0, 0, 0, java.time.ZoneId.of("Asia/Kolkata")).toEpochSecond();
+        String afterCloseMsg = "{\"eventType\":\"EQUITY_PRICE_UPDATE\",\"timestamp\":[2026,12,2,18,0,0,0],\"equityPrices\":[{"
+                + "\"symbol\":\"TCS\",\"time\":" + afterCloseEpoch + ".0,\"lastPrice\":2480.5,"
+                + "\"previousClose\":2472.1,\"change\":8.4,\"changePercent\":0.34}]}";
 
-        consumer.consumeBatch(List.of(message(null)), ack);
+        consumer.consumeBatch(List.of(afterCloseMsg), ack);
 
         verify(mongoService, never()).saveAll(any());
         verify(historyService, never()).saveAll(any());
         verify(ack).acknowledge();
+    }
+
+    @Test
+    void exact1530ClosingTick_isPersistedWithQuoteTime() {
+        when(clock.isCashOpen()).thenReturn(false);
+        ZonedDateTime closingIst = ZonedDateTime.of(2026, 12, 8, 15, 30, 30, 0, java.time.ZoneId.of("Asia/Kolkata"));
+        long epoch = closingIst.toEpochSecond();
+        String msg = "{\"eventType\":\"EQUITY_PRICE_UPDATE\",\"timestamp\":[2026,12,8,15,30,30,0],\"equityPrices\":[{"
+                + "\"symbol\":\"TCS\",\"time\":" + epoch + ".0,\"lastPrice\":2667.1,"
+                + "\"previousClose\":2664.6,\"change\":2.5,\"changePercent\":0.09}]}";
+
+        consumer.consumeBatch(List.of(msg), ack);
+
+        StockPriceDocument doc = savedDoc();
+        assertEquals(2667.1, doc.getLastPrice());
+        assertEquals(2664.6, doc.getPreviousClose());
+        assertEquals(closingIst.toLocalDateTime(), doc.getUpdatedAt());
+        assertEquals(epoch * 1000L, doc.getTimestamp());
+        verify(ack).acknowledge();
+    }
+
+    @Test
+    void outOfOrderTicksInBatch_keepsLatestQuoteTime() {
+        when(clock.isCashOpen()).thenReturn(false);
+        ZonedDateTime newerIst = ZonedDateTime.of(2026, 12, 8, 15, 29, 0, 0, java.time.ZoneId.of("Asia/Kolkata"));
+        ZonedDateTime olderIst = ZonedDateTime.of(2026, 12, 8, 10, 15, 0, 0, java.time.ZoneId.of("Asia/Kolkata"));
+        String newerMsg = "{\"eventType\":\"EQUITY_PRICE_UPDATE\",\"equityPrices\":[{"
+                + "\"symbol\":\"TCS\",\"time\":" + newerIst.toEpochSecond() + ".0,\"lastPrice\":2667.1,"
+                + "\"previousClose\":2664.6,\"change\":2.5,\"changePercent\":0.09}]}";
+        String olderMsg = "{\"eventType\":\"EQUITY_PRICE_UPDATE\",\"equityPrices\":[{"
+                + "\"symbol\":\"TCS\",\"time\":" + olderIst.toEpochSecond() + ".0,\"lastPrice\":2681.0,"
+                + "\"previousClose\":2500.0,\"change\":181.0,\"changePercent\":7.24}]}";
+
+        consumer.consumeBatch(List.of(newerMsg, olderMsg), ack);
+
+        StockPriceDocument doc = savedDoc();
+        assertEquals(2667.1, doc.getLastPrice());
+        assertEquals(2664.6, doc.getPreviousClose());
+        assertEquals(newerIst.toLocalDateTime(), doc.getUpdatedAt());
     }
 }
