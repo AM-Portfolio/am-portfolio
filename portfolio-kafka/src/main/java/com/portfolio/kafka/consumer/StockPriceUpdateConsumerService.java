@@ -222,9 +222,11 @@ public class StockPriceUpdateConsumerService {
                 List<StockPriceDocument> docs = new java.util.ArrayList<>(latestBySymbol.values());
                 // Refresh Redis and L1 caches before Mongo write so transient DB timeouts never stall live/last prices.
                 boolean redisOk = cacheTicksInRedis(docs);
-                stockPriceMongoService.saveAll(docs);
 
+                // Persist to Mongo stock_prices_cache & history ONLY during market hours (09:15-15:30 IST)
+                // so after-hours ticks never overwrite closing prices.
                 if (isMarketHours()) {
+                    stockPriceMongoService.saveAll(docs);
                     final List<StockPriceDocument> snapshot = List.copyOf(docs);
                     CompletableFuture.runAsync(() -> {
                         try {

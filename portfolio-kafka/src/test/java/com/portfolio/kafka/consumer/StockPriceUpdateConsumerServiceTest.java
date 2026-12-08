@@ -54,6 +54,7 @@ class StockPriceUpdateConsumerServiceTest {
     void setUp() {
         Executor direct = Runnable::run;
         lenient().when(clockProvider.getIfAvailable()).thenReturn(clock);
+        lenient().when(clock.isCashOpen()).thenReturn(true);
         consumer = new StockPriceUpdateConsumerService(new ObjectMapper(), mongoService, historyService, direct,
                 clockProvider, redisProvider, marketDataProvider);
     }
@@ -150,5 +151,16 @@ class StockPriceUpdateConsumerServiceTest {
 
         verify(ack, never()).acknowledge();
         verify(ack).nack(0, Duration.ofSeconds(5));
+    }
+
+    @Test
+    void afterMarketHours_skipsMongoSaveAll() {
+        when(clock.isCashOpen()).thenReturn(false);
+
+        consumer.consumeBatch(List.of(message(null)), ack);
+
+        verify(mongoService, never()).saveAll(any());
+        verify(historyService, never()).saveAll(any());
+        verify(ack).acknowledge();
     }
 }

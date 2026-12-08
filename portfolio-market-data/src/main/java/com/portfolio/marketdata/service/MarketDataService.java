@@ -732,37 +732,22 @@ public class MarketDataService {
         boolean cashOpen = marketDataRedisService != null && marketDataRedisService.isCashMarketHours();
         boolean sessionClose = freshness == QuoteFreshness.SESSION_CLOSE;
         // Allow L1 outside cash hours on NORMAL path (populated from Mongo/OHLC EOD),
-        // while keeping Redis strictly cash-hours only so stale intraday ticks never poison EOD close.
+        // while keeping Redis strictly cash-hours only so stale intraday ticks never
+        // poison EOD close.
         boolean skipL1 = sessionClose;
         boolean skipRedis = !cashOpen;
         boolean skipMongoFirst = sessionClose && !cashOpen;
 
-        // During cash market hours (NORMAL path), prefer fresh Mongo stock_prices_cache
-        // ticks from am-stock-price-update before L1/Redis so live Kafka ticks are never
-        // shadowed by stale Redis/L1 entries.
-        if (cashOpen && !sessionClose && stockPriceMongoService != null) {
-            applyMongoPrices(normalized, result, true, false);
-        }
-
-        List<String> missing = normalized.stream()
-                .filter(s -> !result.containsKey(s))
-                .collect(Collectors.toList());
-
-        if (missing.isEmpty()) {
-            log.info("[MarketData] All {} symbols served from Mongo live cache.", result.size());
-            return finalizeMarketData(result, cashOpen, skipHistRepair);
-        }
-
         // 1. L1 in-pod cache — cash hours only (and never on SESSION_CLOSE heatmap
         // path).
         if (!skipL1) {
-            Map<String, MarketData> l1Hits = localCache.getAllPresent(missing);
+            Map<String, MarketData> l1Hits = localCache.getAllPresent(normalized);
             if (l1Hits != null && !l1Hits.isEmpty()) {
                 result.putAll(l1Hits);
             }
         }
 
-        missing = normalized.stream()
+        List<String> missing = normalized.stream()
                 .filter(s -> !result.containsKey(s))
                 .collect(Collectors.toList());
 
@@ -806,10 +791,10 @@ public class MarketDataService {
             return finalizeMarketData(result, cashOpen, skipHistRepair);
         }
 
-        // 3. MongoDB cache (after-hours / fallback) — skipped on SESSION_CLOSE after close
-        // so midday ticks cannot win, and skipped when already checked first during cashOpen.
-        if (!cashOpen && !skipMongoFirst && stockPriceMongoService != null) {
-            applyMongoPrices(missing, result, false, sessionClose);
+        // 3. MongoDB cache — skipped on SESSION_CLOSE after close so midday ticks
+        // cannot win.
+        if (!skipMongoFirst && stockPriceMongoService != null) {
+            applyMongoPrices(missing, result, cashOpen, sessionClose);
             missing = normalized.stream()
                     .filter(s -> !result.containsKey(s))
                     .collect(Collectors.toList());
@@ -860,41 +845,10 @@ public class MarketDataService {
                                 fut.complete(v);
                         });
 
-                        // Store in Redis
+                        // Store in Redis (OHLC never overwrites Mongo stock_prices_cache;
+                        // Mongo is updated only via Kafka during market hours).
                         if (marketDataRedisService != null) {
                             marketDataRedisService.cacheMarketData(fetched);
-                        }
-
-                        // Store in MongoDB asynchronously
-                        if (stockPriceMongoService != null) {
-                            final java.util.Map<String, MarketData> finalFetched = fetched;
-                            java.util.concurrent.CompletableFuture.runAsync(() -> {
-                                try {
-                                    List<com.am.common.amcommondata.document.price.StockPriceDocument> docs = finalFetched
-                                            .values().stream()
-                                            .filter(md -> md != null && md.getLastPrice() != null)
-                                            .map(md -> com.am.common.amcommondata.document.price.StockPriceDocument
-                                                    .builder()
-                                                    .symbol(md.getSymbol())
-                                                    .lastPrice(md.getLastPrice())
-                                                    .previousClose(
-                                                            (md.getPreviousClose() != null && md.getPreviousClose() > 0)
-                                                                    ? md.getPreviousClose()
-                                                                    : null)
-                                                    .openPrice(md.getOhlc() != null ? md.getOhlc().getOpen() : null)
-                                                    .highPrice(md.getOhlc() != null ? md.getOhlc().getHigh() : null)
-                                                    .lowPrice(md.getOhlc() != null ? md.getOhlc().getLow() : null)
-                                                    .timestamp(
-                                                            md.getTimestamp() != null ? md.getTimestamp().toEpochMilli()
-                                                                    : System.currentTimeMillis())
-                                                    .updatedAt(java.time.LocalDateTime.now())
-                                                    .build())
-                                            .collect(Collectors.toList());
-                                    stockPriceMongoService.saveAll(docs);
-                                } catch (Exception e) {
-                                    log.error("[MarketData] MongoDB save failed", e);
-                                }
-                            }, taskExecutor);
                         }
                     }
 
@@ -1034,10 +988,9 @@ public class MarketDataService {
                         // and blocked am-market OHLC while Google had already moved.
                         isStale = tickTime.isBefore(LocalDateTime.now(IST).minusMinutes(2));
                     } else {
-                        LocalDate todayIst = LocalDate.now(IST);
-                        LocalDateTime sessionCloseTime = todayIst.atTime(LocalTime.of(15, 30));
-                        isStale = !tickTime.toLocalDate().isBefore(todayIst)
-                                && tickTime.isBefore(sessionCloseTime);
+                        // After market close, Kafka stops saving to Mongo at 15:30 IST, so today's
+                        // market-hours closing ticks (e.g. 15:29) are the valid closing prices.
+                        isStale = false;
                     }
                 }
                 if (isStale) {

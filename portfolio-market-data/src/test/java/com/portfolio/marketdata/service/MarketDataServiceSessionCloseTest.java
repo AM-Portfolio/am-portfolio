@@ -248,17 +248,38 @@ class MarketDataServiceSessionCloseTest {
     }
 
     @Test
-    void cashOpen_normalPath_prefersFreshMongoTickOverRedisAndOhlc() {
-        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(true);
-        com.am.common.amcommondata.document.price.StockPriceDocument mongoTick =
+    void ohlcFallback_neverWritesToMongoStockPricesCache() {
+        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(false);
+        when(stockPriceMongoService.getPrices(anyList())).thenReturn(Map.of());
+
+        MarketDataResponseWrapper wrapper = new MarketDataResponseWrapper();
+        MarketDataResponse response = new MarketDataResponse();
+        response.setLastPrice(2664.6);
+        response.setPreviousClose(2546.0);
+        wrapper.setData(Map.of("TCS", response));
+        when(marketDataApiClient.getOhlcData(eq(List.of("TCS")), anyString(), anyBoolean()))
+                .thenReturn(Mono.just(wrapper));
+
+        Map<String, MarketData> result =
+                marketDataService.getMarketData(List.of("TCS"), QuoteFreshness.NORMAL);
+
+        assertEquals(2664.6, result.get("TCS").getLastPrice(), 0.01);
+        verify(stockPriceMongoService, never()).saveAll(anyList());
+    }
+
+    @Test
+    void afterHours_acceptsTodaysClosingTickBefore1530() {
+        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(false);
+        LocalDateTime closingTickTime = LocalDateTime.now(IST).withHour(15).withMinute(29).withSecond(0).withNano(0);
+        com.am.common.amcommondata.document.price.StockPriceDocument closingTick =
                 com.am.common.amcommondata.document.price.StockPriceDocument.builder()
                         .symbol("TCS")
                         .lastPrice(2664.6)
                         .previousClose(2546.0)
-                        .updatedAt(LocalDateTime.now(IST))
+                        .updatedAt(closingTickTime)
                         .build();
         when(stockPriceMongoService.getPrices(eq(List.of("TCS"))))
-                .thenReturn(Map.of("TCS", mongoTick));
+                .thenReturn(Map.of("TCS", closingTick));
 
         Map<String, MarketData> result =
                 marketDataService.getMarketData(List.of("TCS"), QuoteFreshness.NORMAL);
@@ -267,7 +288,6 @@ class MarketDataServiceSessionCloseTest {
         assertNotNull(tcs);
         assertEquals(2664.6, tcs.getLastPrice(), 0.01);
         assertEquals(2546.0, tcs.getPreviousClose(), 0.01);
-        verify(portfolioMarketDataRedisService, never()).getMarketData(anyList());
         verify(marketDataApiClient, never()).getOhlcData(anyList(), anyString(), anyBoolean());
     }
 }
