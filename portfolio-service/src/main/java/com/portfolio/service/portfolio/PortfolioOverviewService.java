@@ -60,7 +60,6 @@ public class PortfolioOverviewService {
     private final PortfolioSummaryRedisService portfolioSummaryRedisService;
 
     private final PortfolioSnapshotService portfolioSnapshotService;
-    private final PortfolioSummaryMongoService portfolioSummaryMongoService;
 
     private final PortfolioCalculator portfolioCalculator;
     private final FlowLogger flowLogger;
@@ -164,7 +163,6 @@ public class PortfolioOverviewService {
             PortfolioMapperv1 portfolioMapper,
             @org.springframework.lang.Nullable PortfolioSummaryRedisService portfolioSummaryRedisService,
             PortfolioSnapshotService portfolioSnapshotService,
-            PortfolioSummaryMongoService portfolioSummaryMongoService,
             PortfolioCalculator portfolioCalculator,
             FlowLogger flowLogger,
             @org.springframework.lang.Nullable MarketDataService marketDataService,
@@ -178,7 +176,6 @@ public class PortfolioOverviewService {
         this.portfolioMapper = portfolioMapper;
         this.portfolioSummaryRedisService = portfolioSummaryRedisService;
         this.portfolioSnapshotService = portfolioSnapshotService;
-        this.portfolioSummaryMongoService = portfolioSummaryMongoService;
         this.portfolioCalculator = portfolioCalculator;
         this.flowLogger = flowLogger;
         this.marketDataService = marketDataService;
@@ -498,9 +495,6 @@ public class PortfolioOverviewService {
         if (portfolioSummaryRedisService != null) {
             portfolioSummaryRedisService.cachePortfolioSummary(finalSummary, userId, interval, portfolioId);
         }
-        if (portfolioSummaryMongoService != null) {
-            portfolioSummaryMongoService.cachePortfolioSummary(finalSummary, userId, interval, portfolioId);
-        }
 
         log.info("Completed overviewPortfolio for user: {}", userId);
         return finalSummary;
@@ -654,9 +648,6 @@ public class PortfolioOverviewService {
             if (portfolioSummaryRedisService != null) {
                 portfolioSummaryRedisService.cachePortfolioSummary(cached, userId, interval, portfolioId);
             }
-            if (portfolioSummaryMongoService != null) {
-                portfolioSummaryMongoService.cachePortfolioSummary(cached, userId, interval, portfolioId);
-            }
             return Optional.of(cached);
         } catch (Exception e) {
             log.warn("Summary price overlay failed; cold-building instead of cached KPIs: {}", e.getMessage());
@@ -683,16 +674,6 @@ public class PortfolioOverviewService {
             }
             if (cachedSummary.isPresent()) {
                 log.info("Serving portfolio summary from Redis cache - User: {}, Interval: {}",
-                        userId, interval != null ? interval.getCode() : "null");
-                return cachedSummary;
-            }
-        }
-
-        // Tier 2: Mongo
-        if (portfolioSummaryMongoService != null) {
-            cachedSummary = portfolioSummaryMongoService.getLatestFreshSummary(userId, interval, portfolioId);
-            if (cachedSummary.isPresent()) {
-                log.info("Serving portfolio summary from Mongo cache - User: {}, Interval: {}",
                         userId, interval != null ? interval.getCode() : "null");
                 return cachedSummary;
             }

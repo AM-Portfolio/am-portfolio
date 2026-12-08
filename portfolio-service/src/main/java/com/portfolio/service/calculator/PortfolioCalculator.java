@@ -242,9 +242,9 @@ public class PortfolioCalculator {
                 });
         try {
             java.util.concurrent.CompletableFuture.allOf(quotesFuture, mfFuture)
-                    .get(2000, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    .get(10000, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Exception e) {
-            log.debug("[Holdings] {} quotes/MF combined await timed out at 2.0s: {}", phase, e.getMessage());
+            log.debug("[Holdings] {} quotes/MF combined await timed out at 10.0s: {}", phase, e.getMessage());
         }
         Map<String, MarketData> apiData = quotesFuture.getNow(Map.of());
         Map<String, MutualFundNavMark> mfMarks = mfFuture.getNow(Map.of());
@@ -603,7 +603,8 @@ public class PortfolioCalculator {
                         ? priceDoc.getPreviousClose()
                         : null;
                 boolean mongoComplete = mongoLast != null && mongoPrev != null
-                        && MarketDataService.isDistinctPrior(mongoPrev, mongoLast);
+                        && MarketDataService.isDistinctPrior(mongoPrev, mongoLast)
+                        && (isCashOpen() || MarketDataService.isUsableAfterHoursMongoDoc(priceDoc));
                 if (!isCashOpen() && mongoComplete) {
                     currentPrice = mongoLast;
                     previousClosePrice = mongoPrev;

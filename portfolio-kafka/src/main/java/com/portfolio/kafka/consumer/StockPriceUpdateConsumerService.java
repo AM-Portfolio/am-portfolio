@@ -145,8 +145,8 @@ public class StockPriceUpdateConsumerService {
         }
         try {
             Map<String, StockPriceDocument> latestBySymbol = new java.util.LinkedHashMap<>();
+             Map<String, StockPriceDocument> sessionBySymbol = new java.util.LinkedHashMap<>();
             long nowMs = System.currentTimeMillis();
-            LocalDateTime nowDt = LocalDateTime.now();
             ZonedDateTime nowIst = ZonedDateTime.now(PreviousCloseSession.IST);
             int parseErrors = 0;
             int prevVerified = 0;
@@ -196,6 +196,10 @@ public class StockPriceUpdateConsumerService {
                         java.time.LocalDate prevDate = verdict == PreviousCloseSession.Verdict.VERIFIED
                                 ? PreviousCloseSession.parseSessionDate(sd.getPreviousCloseDate())
                                 : null;
+                        long tickMs = quoteTime != null ? quoteTime.toInstant().toEpochMilli() : nowMs;
+                        LocalDateTime tickDt = quoteTime != null
+                                ? quoteTime.withZoneSameInstant(PreviousCloseSession.IST).toLocalDateTime()
+                                : nowIst.toLocalDateTime();
                         StockPriceDocument doc = StockPriceDocument.builder()
                                 .symbol(sym)
                                 .lastPrice(sd.getLastPrice())
@@ -207,10 +211,13 @@ public class StockPriceUpdateConsumerService {
                                 .change(usePrev ? sd.getChange() : null)
                                 .changePercent(usePrev ? sd.getChangePercent() : null)
                                 .exchange(sd.getExchange())
-                                .timestamp(nowMs)
-                                .updatedAt(nowDt)
+                                .timestamp(tickMs)
+                                .updatedAt(tickDt)
                                 .build();
-                        latestBySymbol.put(sym, doc);
+                        putIfNewer(latestBySymbol, sym, doc);
+                        if (isSessionTick(quoteTime)) {
+                            putIfNewer(sessionBySymbol, sym, doc);
+                        }
                     }
                 } catch (Exception parseEx) {
                     parseErrors++;
@@ -220,12 +227,18 @@ public class StockPriceUpdateConsumerService {
 
             if (!latestBySymbol.isEmpty()) {
                 List<StockPriceDocument> docs = new java.util.ArrayList<>(latestBySymbol.values());
-                // Refresh Redis and L1 caches before Mongo write so transient DB timeouts never stall live/last prices.
-                boolean redisOk = cacheTicksInRedis(docs);
-                stockPriceMongoService.saveAll(docs);
+                boolean marketOpenNow = isMarketHours();
+                // Refresh Redis and L1 caches during live market hours only so draining an
+                // after-hours backlog never saturates Redis pipelines.
+                boolean redisOk = marketOpenNow && cacheTicksInRedis(docs);
 
-                if (isMarketHours()) {
-                    final List<StockPriceDocument> snapshot = List.copyOf(docs);
+                // Persist to Mongo stock_prices_cache & history ONLY for ticks from market hours
+                // (09:15-15:30 IST) so after-hours ticks never overwrite closing prices while
+                // catching up a late market-session backlog still updates Mongo.
+                if (!sessionBySymbol.isEmpty()) {
+                    List<StockPriceDocument> sessionDocs = new java.util.ArrayList<>(sessionBySymbol.values());
+                    stockPriceMongoService.saveAll(sessionDocs);
+                    final List<StockPriceDocument> snapshot = List.copyOf(sessionDocs);
                     CompletableFuture.runAsync(() -> {
                         try {
                             stockPriceHistoryMongoService.saveAll(snapshot);
@@ -297,6 +310,32 @@ public class StockPriceUpdateConsumerService {
             log.debug("[L1Sync] Refreshed L1 cache for {} symbols", batch.size());
         }
         return redisOk;
+    }
+
+    private static void putIfNewer(
+            Map<String, StockPriceDocument> map, String sym, StockPriceDocument incoming) {
+        StockPriceDocument existing = map.get(sym);
+        if (existing == null || existing.getTimestamp() == null || incoming.getTimestamp() == null
+                || incoming.getTimestamp() >= existing.getTimestamp()) {
+            map.put(sym, incoming);
+        }
+    }
+
+    private boolean isSessionTick(ZonedDateTime quoteTime) {
+        if (isMarketHours()) {
+            return true;
+        }
+        if (quoteTime == null) {
+            return false;
+        }
+        ZonedDateTime ist = quoteTime.withZoneSameInstant(PreviousCloseSession.IST);
+        java.time.DayOfWeek day = ist.getDayOfWeek();
+        if (day == java.time.DayOfWeek.SATURDAY || day == java.time.DayOfWeek.SUNDAY) {
+            return false;
+        }
+        java.time.LocalTime t = ist.toLocalTime();
+        return !t.isBefore(java.time.LocalTime.of(9, 15))
+                && !t.isAfter(java.time.LocalTime.of(16, 0));
     }
 
     String cleanSymbol(String symbol) {

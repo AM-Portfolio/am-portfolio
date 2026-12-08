@@ -732,7 +732,8 @@ public class MarketDataService {
         boolean cashOpen = marketDataRedisService != null && marketDataRedisService.isCashMarketHours();
         boolean sessionClose = freshness == QuoteFreshness.SESSION_CLOSE;
         // Allow L1 outside cash hours on NORMAL path (populated from Mongo/OHLC EOD),
-        // while keeping Redis strictly cash-hours only so stale intraday ticks never poison EOD close.
+        // while keeping Redis strictly cash-hours only so stale intraday ticks never
+        // poison EOD close.
         boolean skipL1 = sessionClose;
         boolean skipRedis = !cashOpen;
         boolean skipMongoFirst = sessionClose && !cashOpen;
@@ -844,41 +845,10 @@ public class MarketDataService {
                                 fut.complete(v);
                         });
 
-                        // Store in Redis
+                        // Store in Redis (OHLC never overwrites Mongo stock_prices_cache;
+                        // Mongo is updated only via Kafka during market hours).
                         if (marketDataRedisService != null) {
                             marketDataRedisService.cacheMarketData(fetched);
-                        }
-
-                        // Store in MongoDB asynchronously
-                        if (stockPriceMongoService != null) {
-                            final java.util.Map<String, MarketData> finalFetched = fetched;
-                            java.util.concurrent.CompletableFuture.runAsync(() -> {
-                                try {
-                                    List<com.am.common.amcommondata.document.price.StockPriceDocument> docs = finalFetched
-                                            .values().stream()
-                                            .filter(md -> md != null && md.getLastPrice() != null)
-                                            .map(md -> com.am.common.amcommondata.document.price.StockPriceDocument
-                                                    .builder()
-                                                    .symbol(md.getSymbol())
-                                                    .lastPrice(md.getLastPrice())
-                                                    .previousClose(
-                                                            (md.getPreviousClose() != null && md.getPreviousClose() > 0)
-                                                                    ? md.getPreviousClose()
-                                                                    : null)
-                                                    .openPrice(md.getOhlc() != null ? md.getOhlc().getOpen() : null)
-                                                    .highPrice(md.getOhlc() != null ? md.getOhlc().getHigh() : null)
-                                                    .lowPrice(md.getOhlc() != null ? md.getOhlc().getLow() : null)
-                                                    .timestamp(
-                                                            md.getTimestamp() != null ? md.getTimestamp().toEpochMilli()
-                                                                    : System.currentTimeMillis())
-                                                    .updatedAt(java.time.LocalDateTime.now())
-                                                    .build())
-                                            .collect(Collectors.toList());
-                                    stockPriceMongoService.saveAll(docs);
-                                } catch (Exception e) {
-                                    log.error("[MarketData] MongoDB save failed", e);
-                                }
-                            }, taskExecutor);
                         }
                     }
 
@@ -1018,10 +988,12 @@ public class MarketDataService {
                         // and blocked am-market OHLC while Google had already moved.
                         isStale = tickTime.isBefore(LocalDateTime.now(IST).minusMinutes(2));
                     } else {
-                        LocalDate todayIst = LocalDate.now(IST);
-                        LocalDateTime sessionCloseTime = todayIst.atTime(LocalTime.of(15, 30));
-                        isStale = !tickTime.toLocalDate().isBefore(todayIst)
-                                && tickTime.isBefore(sessionCloseTime);
+                        // After market close, only today's market-session closing ticks (09:15-15:30
+                        // IST)
+                        // or prior-day closing ticks with valid previousClose are usable; post-15:30
+                        // ticks
+                        // (e.g. 15:45 stale/polluted writes) must fall back to Market Data OHLC.
+                        isStale = !isUsableAfterHoursMongoDoc(doc);
                     }
                 }
                 if (isStale) {
@@ -1082,6 +1054,38 @@ public class MarketDataService {
         } catch (Exception e) {
             log.warn("[MarketData] MongoDB read failed: {}", e.getMessage());
         }
+    }
+
+    /**
+     * After cash market close, a Mongo {@code stock_prices_cache} entry is usable
+     * only if it has
+     * a positive {@code previousClose} and, when dated today (IST), its tick
+     * timestamp falls within
+     * cash market hours (09:15–15:30 IST). Post-15:30 writes (e.g., stale
+     * after-hours ticks) are
+     * rejected so callers fall back to live Market Data OHLC.
+     */
+    public static boolean isUsableAfterHoursMongoDoc(
+            com.am.common.amcommondata.document.price.StockPriceDocument doc) {
+        if (doc == null || doc.getPreviousClose() == null || doc.getPreviousClose() <= 0) {
+            return false;
+        }
+        LocalDateTime tickTime = doc.getUpdatedAt();
+        if (tickTime == null && doc.getTimestamp() != null) {
+            tickTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(doc.getTimestamp()), IST);
+        }
+        if (tickTime == null) {
+            return true;
+        }
+        LocalDate todayIst = LocalDate.now(IST);
+        if (tickTime.toLocalDate().equals(todayIst)) {
+            java.time.LocalTime t = tickTime.toLocalTime();
+            if (t.isBefore(java.time.LocalTime.of(9, 15))
+                    || t.isAfter(java.time.LocalTime.of(16, 0))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

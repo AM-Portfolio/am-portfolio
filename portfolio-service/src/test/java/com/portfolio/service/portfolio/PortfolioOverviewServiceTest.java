@@ -51,9 +51,6 @@ class PortfolioOverviewServiceTest {
     private PortfolioCalculator portfolioCalculator;
 
     @Mock
-    private PortfolioSummaryMongoService portfolioSummaryMongoService;
-
-    @Mock
     private com.am.common.amcommondata.service.PortfolioSnapshotService portfolioSnapshotService;
 
     @Mock
@@ -124,6 +121,8 @@ class PortfolioOverviewServiceTest {
         assertNotNull(result.getTodayGainLoss());
         assertEquals(-50.28, result.getTodayGainLoss(), 0.01);
         assertEquals(-50.28, result.getTotalGainLoss(), 0.01);
+        verify(portfolioSummaryRedisService).cachePortfolioSummary(any(PortfolioSummaryV1.class), eq(userId),
+                eq(TimeInterval.ONE_DAY), isNull());
     }
 
     @Test
@@ -377,6 +376,8 @@ class PortfolioOverviewServiceTest {
         assertNotNull(result.getTodayGainLoss());
         assertEquals(-50.28, result.getTodayGainLoss(), 0.01);
         assertEquals(-50.28, result.getTotalGainLoss(), 0.01);
+        verify(portfolioSummaryRedisService).cachePortfolioSummary(any(PortfolioSummaryV1.class), eq(userId),
+                eq(TimeInterval.ONE_DAY), isNull());
     }
 
     @Test

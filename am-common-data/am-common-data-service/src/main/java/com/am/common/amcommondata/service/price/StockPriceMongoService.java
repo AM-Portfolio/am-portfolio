@@ -75,8 +75,18 @@ public class StockPriceMongoService {
     }
 
     private void executeBulkUpsert(List<StockPriceDocument> chunk) {
-        BulkOperations bulkOps = mongoTemplate.bulkOps(BulkOperations.BulkMode.UNORDERED, StockPriceDocument.class);
+        List<String> symbols = new ArrayList<>(chunk.size());
         for (StockPriceDocument price : chunk) {
+            symbols.add(price.getSymbol());
+        }
+        Map<String, Long> existingTimestamps = loadExistingTimestamps(symbols);
+        BulkOperations bulkOps = mongoTemplate.bulkOps(BulkOperations.BulkMode.UNORDERED, StockPriceDocument.class);
+        int ops = 0;
+        for (StockPriceDocument price : chunk) {
+            Long existingTs = existingTimestamps.get(price.getSymbol());
+            if (existingTs != null && price.getTimestamp() != null && price.getTimestamp() < existingTs) {
+                continue;
+            }
             Query query = new Query(Criteria.where("_id").is(price.getSymbol()));
             Update update = new Update()
                     .set("lastPrice", price.getLastPrice())
@@ -101,8 +111,29 @@ public class StockPriceMongoService {
             }
 
             bulkOps.upsert(query, update);
+            ops++;
         }
-        bulkOps.execute();
+        if (ops > 0) {
+            bulkOps.execute();
+        }
+    }
+
+    private Map<String, Long> loadExistingTimestamps(List<String> symbols) {
+        Map<String, Long> map = new HashMap<>();
+        if (symbols == null || symbols.isEmpty()) {
+            return map;
+        }
+        Query q = new Query(Criteria.where("_id").in(symbols));
+        q.fields().include("_id").include("timestamp");
+        List<StockPriceDocument> docs = mongoTemplate.find(q, StockPriceDocument.class);
+        if (docs != null) {
+            for (StockPriceDocument d : docs) {
+                if (d != null && d.getSymbol() != null && d.getTimestamp() != null) {
+                    map.put(d.getSymbol(), d.getTimestamp());
+                }
+            }
+        }
+        return map;
     }
 
     private static boolean isTransientMongoException(Throwable throwable) {

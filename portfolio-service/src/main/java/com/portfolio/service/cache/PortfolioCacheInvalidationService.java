@@ -15,7 +15,6 @@ import com.portfolio.redis.service.PortfolioIntelligenceRedisService;
 import com.portfolio.redis.service.PortfolioSummaryRedisService;
 import com.portfolio.service.accounts.AccountsHubService;
 import com.portfolio.service.portfolio.PortfolioHoldingsService;
-import com.portfolio.service.portfolio.PortfolioSummaryMongoService;
 
 /**
  * Centralized portfolio cache invalidation after book delete.
@@ -34,7 +33,6 @@ public class PortfolioCacheInvalidationService {
     private final PortfolioIntelligenceRedisService intelligenceRedisService;
     @Nullable
     private final PortfolioHeatmapRedisService heatmapRedisService;
-    private final PortfolioSummaryMongoService summaryMongoService;
 
     @Nullable
     private final PortfolioIntelligenceHistoryRedisService intelligenceHistoryRedisService;
@@ -48,7 +46,6 @@ public class PortfolioCacheInvalidationService {
             PortfolioHoldingsService holdingsService,
             @Autowired(required = false) PortfolioIntelligenceRedisService intelligenceRedisService,
             @Autowired(required = false) PortfolioHeatmapRedisService heatmapRedisService,
-            PortfolioSummaryMongoService summaryMongoService,
             @Autowired(required = false) PortfolioIntelligenceHistoryRedisService intelligenceHistoryRedisService,
             @Autowired(required = false) CacheManager cacheManager) {
         this.summaryRedisService = summaryRedisService;
@@ -56,7 +53,6 @@ public class PortfolioCacheInvalidationService {
         this.holdingsService = holdingsService;
         this.intelligenceRedisService = intelligenceRedisService;
         this.heatmapRedisService = heatmapRedisService;
-        this.summaryMongoService = summaryMongoService;
         this.intelligenceHistoryRedisService = intelligenceHistoryRedisService;
         this.cacheManager = cacheManager;
     }
@@ -142,23 +138,6 @@ public class PortfolioCacheInvalidationService {
             evictedCaches++;
         } catch (Exception e) {
             log.error("[CacheInvalidation] XIRR cache eviction failed", e);
-        }
-
-        try {
-            for (TimeInterval interval : TimeInterval.values()) {
-                summaryMongoService.deleteCache(owner, interval, portfolioId);
-                summaryMongoService.deleteCache(owner, interval, "all");
-                summaryMongoService.deleteCache(owner, interval, "all:you");
-                if (familyMemberId != null && !familyMemberId.isBlank()) {
-                    summaryMongoService.deleteCache(owner, interval, "all:" + familyMemberId);
-                }
-                if (name != null && !name.isBlank() && !name.equals(portfolioId)) {
-                    summaryMongoService.deleteCache(owner, interval, name);
-                }
-            }
-            evictedCaches++;
-        } catch (Exception e) {
-            log.error("[CacheInvalidation] Mongo summary deletion failed", e);
         }
 
         if (cacheManager != null) {
