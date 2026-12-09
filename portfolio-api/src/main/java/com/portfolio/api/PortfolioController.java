@@ -865,6 +865,15 @@ public class PortfolioController {
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
+    @Operation(summary = "Wait for a portfolio import status update")
+    @GetMapping("/imports/{importId}/wait")
+    public java.util.concurrent.CompletableFuture<ResponseEntity<Void>> waitForPortfolioImport(
+            @PathVariable java.util.UUID importId) {
+        String userId = UserContext.getUserIdOrThrow();
+        return portfolioImportProgressRedisService.waitForChange(importId.toString(), userId)
+                .thenApply(ignored -> ResponseEntity.noContent().build());
+    }
+
     private PortfolioHistoryResponse toHistoryResponse(String userId, List<PortfolioSnapshotModel> points) {
         PortfolioHistoryStatusResponse status;
         try {

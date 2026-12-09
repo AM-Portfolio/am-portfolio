@@ -137,7 +137,7 @@ public class PortfolioUpdateConsumerService {
         objectMapper.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     }
 
-    @KafkaListener(topics = "${app.kafka.portfolio.topic:${app.kafka.portfolio.consumer.topic:am-portfolio}}", groupId = "${app.kafka.portfolio.consumer.id:am-portfolio-group-1}", containerFactory = "kafkaListenerContainerFactory")
+    @KafkaListener(topics = "${app.kafka.portfolio.topic:${app.kafka.portfolio.consumer.topic:am-portfolio}}", groupId = "${app.kafka.portfolio.consumer.id:am-portfolio-group-1}", containerFactory = "kafkaListenerContainerFactory", properties = "max.poll.records=1")
     public void consume(
             org.apache.kafka.clients.consumer.ConsumerRecord<String, String> record,
             Acknowledgment acknowledgment) {
@@ -310,7 +310,7 @@ public class PortfolioUpdateConsumerService {
                     event.getPortfolioId(), event.getBrokerType());
             return;
         }
-        PortfolioModelV1 portfolioModel = portfolioMapper.toPortfolioModelV1(event);
+        PortfolioModelV1 portfolioModel = portfolioMapper.mapDocumentForBatchNormalization(event);
         // Batch ISIN→ticker normalize (same as HTTP /sync) before persist.
         // Must not block Mongo upsert + trade fan-out if Market Data is slow/down.
         try {

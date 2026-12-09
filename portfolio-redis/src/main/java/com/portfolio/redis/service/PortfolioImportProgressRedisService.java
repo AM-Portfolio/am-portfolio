@@ -5,6 +5,9 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -54,6 +57,8 @@ public class PortfolioImportProgressRedisService {
     private int ttlHours;
 
     private final StringRedisTemplate redis;
+    private record ImportOwner(String userId, String importId) {}
+    private final Map<ImportOwner, CompletableFuture<Void>> waiters = new ConcurrentHashMap<>();
 
     public PortfolioImportProgressRedisService(@Nullable StringRedisTemplate redis) {
         this.redis = redis;
@@ -81,6 +86,9 @@ public class PortfolioImportProgressRedisService {
                     Instant.now().toString(), String.valueOf(Duration.ofHours(Math.max(1, ttlHours)).toSeconds()));
             if (completed != null && completed < 0) {
                 log.warn("[PortfolioImport] owner mismatch while recording event importId={}", importId);
+            } else if (completed != null) {
+                var waiter = waiters.get(new ImportOwner(userId, importId));
+                if (waiter != null) waiter.complete(null);
             }
         } catch (Exception e) {
             // Throw so Kafka does not acknowledge an event whose visible progress was lost.
@@ -108,6 +116,21 @@ public class PortfolioImportProgressRedisService {
             log.warn("[PortfolioImport] status lookup failed importId={}", importId, e);
             return Optional.empty();
         }
+    }
+
+    /** Wake callers on a local write. The timeout covers other replicas and reconnects. */
+    public CompletableFuture<Void> waitForChange(String importId, String userId) {
+        if (waiters.size() >= 1024) {
+            return CompletableFuture.completedFuture(null);
+        }
+        var key = new ImportOwner(userId, importId);
+        var future = waiters.computeIfAbsent(key, ignored ->
+                new CompletableFuture<Void>().completeOnTimeout(null, 12, TimeUnit.SECONDS));
+        future.whenComplete((result, error) -> waiters.remove(key, future));
+        if (get(importId, userId).filter(status -> "READY".equals(status.getStatus())).isPresent()) {
+            future.complete(null);
+        }
+        return future;
     }
 
     private String jobKey(String importId) { return prefix() + "import:job:" + importId; }

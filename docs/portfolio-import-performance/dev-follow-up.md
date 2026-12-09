@@ -25,3 +25,16 @@
 Local parsing of the supplied statement took 4.04 seconds and produced 103 holdings, 10 demat accounts, five mutual fund folios, six portfolio update events and one CAS envelope. This measures parsing and fanout only.
 
 Both replacement dev pods became Ready and both health endpoints returned 200. The portfolio rollout initially failed Vault CSI authentication because the live class used the legacy mount and role. It was aligned with the canonical dev overlay (`jwt-nonprod`, `am-backend-role-dev`, audience `vault`). A fresh portfolio pod then started and joined the document Kafka consumer group. The authenticated upload and cross-page comparison still require a fresh dev session.
+
+## Authenticated dev run on 9 December
+
+- Baseline: portfolio list HTTP 200 in 1.81 s (13 portfolios). Users accounts hub HTTP 200 in 2.44 s (13 portfolios, 26 demat accounts and three family members).
+- The upload returned HTTP 200 in 6.71 s with 103 holdings and a FAMILY match. The extractor logged six portfolio update records and one CAS document on partition 2.
+- Import `ceb49b9d-9733-4b69-809e-9ac442e4d142` did not reach READY during the 115-second status check. Status returned 404 with no recorded progress, so the post-READY read comparison was not run.
+- During the test window, the document consumer hit Kafka's poll timeout while processing earlier records and lost its partition assignment before committing an offset. Existing records on partition 2 included several sequential market lookups. Cap the document consumer's poll batch size, measure time per handler step, and remove redundant symbol lookups from its critical path. Then verify the partition catches up and repeat the authenticated status and cross-page checks.
+
+## Consumer latency and browser notification follow-up
+
+- The replay of partition 2 offset 1791 saved its Mongo document at 19:00:18, evicted the in-process holdings cache at 19:00:21, and did not return from heatmap Redis eviction until 19:02:56. The eviction scanned the Redis keyspace for a single owner's keys. The new implementation bumps an owner cache revision with one Redis write. Previous entries expire under their existing TTL.
+- The document listener now fetches one Kafka record per poll and uses the existing batch symbol resolver once per portfolio. The standalone and trade mapper paths retain their original symbol handling.
+- The browser waits on an authenticated, owner-scoped endpoint. After the backend records import progress, it wakes the waiting request. The client re-reads durable status and refreshes the portfolio views once READY is observed. A 12-second server timeout covers missed signals and different replicas. Clients also retain their status polling fallback.
