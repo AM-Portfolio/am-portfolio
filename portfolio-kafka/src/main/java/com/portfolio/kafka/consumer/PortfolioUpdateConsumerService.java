@@ -343,7 +343,11 @@ public class PortfolioUpdateConsumerService {
             }
             if (activeMarketSymbolPublisher != null)
                 activeMarketSymbolPublisher.publishFromPortfolio(saved);
-            enqueueDocumentHistoryAndWarmIntraday(saved, portfolioId);
+            CompletableFuture.runAsync(() -> enqueueDocumentHistoryAndWarmIntraday(saved, portfolioId))
+                    .exceptionally(error -> {
+                        log.warn("[DOC] Chart warmup failed for portfolioId={}", portfolioId, error);
+                        return null;
+                    });
             PortfolioSummaryWarmService warm = summaryWarmService.getIfAvailable();
             if (warm != null) {
                 warm.warmUserAsync(saved.getOwner());
