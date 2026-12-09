@@ -3,6 +3,8 @@ package com.portfolio.redis.service;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.when;
 
 import java.util.Map;
@@ -13,6 +15,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.test.util.ReflectionTestUtils;
 
 @ExtendWith(MockitoExtension.class)
@@ -20,6 +23,23 @@ class PortfolioImportProgressRedisServiceTest {
 
     @Mock private StringRedisTemplate redis;
     @Mock private HashOperations<String, Object, Object> hashOperations;
+
+    @Test
+    void savedEventWakesOnlyTheImportOwner() {
+        var service = new PortfolioImportProgressRedisService(redis);
+        ReflectionTestUtils.setField(service, "redisEnabled", true);
+        when(redis.opsForHash()).thenReturn(hashOperations);
+        when(redis.execute(org.mockito.ArgumentMatchers.<RedisScript<Long>>any(),
+                anyList(), any(Object[].class))).thenReturn(1L);
+
+        var owner = service.waitForChange("job-1", "owner");
+        var other = service.waitForChange("job-1", "other");
+        assertFalse(owner.isDone());
+        service.recordPortfolioSaved("job-1", "owner", "event-1", 1, 4, true);
+        assertTrue(owner.isDone());
+        assertFalse(other.isDone());
+        other.complete(null);
+    }
 
     @Test
     void statusIsVisibleOnlyToItsOwner() {
