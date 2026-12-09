@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.portfolio.kafka.publisher.PortfolioEventPublisher;
 import org.springframework.context.annotation.Lazy;
 import com.portfolio.redis.service.PortfolioHoldingsRedisService;
+import com.portfolio.redis.service.PortfolioImportProgressRedisService;
 import com.portfolio.service.accounts.AccountsHubService;
 import com.portfolio.service.cas.CasImportService;
 import com.portfolio.service.family.FamilyMemberService;
@@ -102,6 +103,8 @@ public class PortfolioUpdateConsumerService {
     private final PortfolioEventPublisher portfolioEventPublisher;
     @org.springframework.lang.Nullable
     private final PortfolioHoldingsRedisService portfolioHoldingsRedisService;
+    @org.springframework.lang.Nullable
+    private final PortfolioImportProgressRedisService portfolioImportProgressRedisService;
     @org.springframework.lang.Nullable
     private final com.portfolio.redis.service.PortfolioSummaryRedisService portfolioSummaryRedisService;
     @org.springframework.lang.Nullable
@@ -194,6 +197,12 @@ public class PortfolioUpdateConsumerService {
                 if (event.getUserId() != null) {
                     portfolioHoldingsService.evictPaintCacheForUser(event.getUserId());
                     AccountsHubService.invalidateXirrCache(event.getUserId());
+                }
+                if (portfolioImportProgressRedisService != null && event.getImportId() != null) {
+                    portfolioImportProgressRedisService.recordCasDocumentSaved(
+                            event.getImportId(), event.getUserId(), event.getId() != null ? event.getId().toString() : null,
+                            event.getImportExpectedPortfolioCount() != null ? event.getImportExpectedPortfolioCount() : 0,
+                            Boolean.TRUE.equals(event.getImportRequiresCasDocument()));
                 }
                 markProcessed(dedupKey);
 
@@ -312,6 +321,7 @@ public class PortfolioUpdateConsumerService {
         }
         PortfolioModelV1 saved = portfolioService.upsertDocumentPortfolio(portfolioModel);
         if (saved != null && saved.getOwner() != null) {
+            AccountsHubService.invalidateXirrCache(saved.getOwner());
             String portfolioId = saved.getId() != null ? saved.getId().toString() : null;
             if (portfolioHoldingsRedisService != null) {
                 portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);
@@ -340,6 +350,14 @@ public class PortfolioUpdateConsumerService {
             }
         }
         publishUpdate(saved, event.getSource(), event.getPortfolioId());
+        if (saved != null && portfolioImportProgressRedisService != null && event.getImportId() != null) {
+            int holdingsCount = (event.getEquities() != null ? event.getEquities().size() : 0)
+                    + (event.getMutualFunds() != null ? event.getMutualFunds().size() : 0);
+            portfolioImportProgressRedisService.recordPortfolioSaved(
+                    event.getImportId(), saved.getOwner(), event.getId() != null ? event.getId().toString() : null,
+                    event.getImportExpectedPortfolioCount() != null ? event.getImportExpectedPortfolioCount() : 0,
+                    holdingsCount, Boolean.TRUE.equals(event.getImportRequiresCasDocument()));
+        }
     }
 
     /**
