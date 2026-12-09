@@ -1,8 +1,8 @@
 # Portfolio document import: diagnosis and implementation plan
 
-**Status:** implementation in progress; focused tests and Docker image build pass; pushing feature branches and CI image builds next  
-**Investigation date:** 2026-12-09  
-**Backend base:** `main` at `21d5f28ad3e02789d6a9b679f3fdff82f51793c1`  
+**Status:** feature branches pushed; backend, extractor, and UI deployed to dev; awaiting user-run document acceptance
+**Investigation date:** 2026-12-09
+**Backend base:** `main` at `21d5f28ad3e02789d6a9b679f3fdff82f51793c1`
 **Feature branch:** `feature/document-portfolio-loading-20261209`
 
 ## Goal
@@ -88,9 +88,9 @@ Persist the job ID on the client so navigation, reload, and app resume can recov
 
 Three local worktrees were created from the corresponding `main` branches under `feature/document-portfolio-loading-20261209`:
 
-- `am-portfolio` base `21d5f28a`; not yet pushed; deployment pending CI image publication.
-- `am-modern-ui` base `9c086a19`; not yet pushed; deployment pending CI image publication.
-- `am-doc-intelligence` base `14f16583`; not yet pushed; deployment pending CI image publication.
+- `am-portfolio` base `21d5f28a`; commit `cc1d92f0`; pushed. CI build failed because the reusable workflow GitHub token received 401 for private `am-common-data-service`; locally built/pushed the tested image instead.
+- `am-modern-ui` base `9c086a19`; commit `38161d51`; pushed; Web CI/build and dev deployment succeeded.
+- `am-doc-intelligence` base `14f16583`; commit `7c5c934`; pushed; extractor build and dev deployment succeeded.
 
 Implemented locally:
 
@@ -104,7 +104,7 @@ Focused verification completed: backend targeted Maven tests passed (11 tests ac
 
 Known gaps before release: import progress currently lives only in Redis (24-hour TTL), so Redis loss/restart can lose client-visible state; unresolved family events can be skipped without a terminal failure state; stage timing/Grafana dashboard metrics and single history enqueue have not been implemented; full endpoint, ownership, all-package/build and real-upload acceptance remain unverified. Add durable recovery/failure semantics before calling this production-ready.
 
-The supplied kubeconfig context `dev` reaches `https://kubeapi-dev.asrax.in`; `am-apps-dev` is reachable and deployment permission is present. The deploy doctor rejects the alias because it expects `am-vps-itsmart` or `am-vps-nonprod`, so deployments must pass explicit `--kubeconfig` and `--context dev`. The initial local Docker attempt stopped safely because `amctl` does not provide its required BuildKit secret. The Dockerfile was then changed to consume the CI-built JAR, and a local Docker image build passed without package credentials in the Dockerfile. No image has been pushed and no cluster change has occurred yet. Next: push the three feature branches, wait for their CI image publications, deploy the backend image to dev, then verify rollout/health and status endpoint. The Kubernetes service-account token in the supplied kubeconfig is long-lived and has been exposed in chat; rotate it after deployment.
+The supplied kubeconfig context `dev` reaches `https://kubeapi-dev.asrax.in`; `am-apps-dev` is reachable and deployment permission is present. The deploy doctor rejects the alias because it expects `am-vps-itsmart` or `am-vps-nonprod`, so deployments must pass explicit `--kubeconfig` and `--context dev`. The initial local Docker attempt stopped safely because `amctl` does not provide its required BuildKit secret. The Dockerfile was then changed to consume the CI-built JAR, and a local Docker image build passed without package credentials in the Dockerfile. Dev deployment completed on 2026-12-09. Backend `am-portfolio-dev` is Helm revision 48 with image `ghcr.io/am-portfolio/am-portfolio/am-portfolio:feature-doc-import-cc1d92f0` (digest `sha256:cfb285a374e7a4f5fae135384d6d7cb76c96662abf7bab8f3af26ff3380e0468`), 1/1 ready. Extractor `am-email-extractor-dev` is 1/1 ready on image tag `48284471113`; UI `am-modern-ui-dev` is 1/1 ready on image tag `48284471777`. Dev workflow gates were approved for dev only; preprod was not approved. Health checks: backend actuator health 200 (~1.37s), extractor `/email/api/v1/health` 200 (~1.05s), UI root and `/app/doc-intel/upload` 200. The unauthenticated import status route returned 401 as expected; authenticated status payload/ownership has not been checked because the previously pasted bearer token must not be reused. Backend GitHub build remains failed at Maven dependency resolution (401 for private `am-common-data-service`), although local Maven package/tests and local Docker image build passed; the image was pushed with the custom tag above. The user must upload a representative document in dev to complete end-to-end acceptance and confirm all portfolios appear. The kubeconfig context was restored to `dev` after deployment. Its long-lived service-account token was exposed in chat; rotate it.
 ## Proposed design
 
 ### 1. Define an import job and event contract
