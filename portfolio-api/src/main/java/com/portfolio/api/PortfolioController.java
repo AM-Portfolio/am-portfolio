@@ -874,6 +874,44 @@ public class PortfolioController {
                 .thenApply(ignored -> ResponseEntity.noContent().build());
     }
 
+    @Operation(summary = "Stream portfolio import progress via SSE")
+    @GetMapping(value = "/imports/{importId}/events", produces = org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE)
+    public org.springframework.web.servlet.mvc.method.annotation.SseEmitter streamPortfolioImport(
+            @PathVariable java.util.UUID importId) {
+        String userId = UserContext.getUserIdOrThrow();
+        String id = importId.toString();
+        var emitter = new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(60_000L);
+        var closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.function.Consumer<PortfolioImportStatus> sendStatus = status -> {
+            if (closed.get()) return;
+            try {
+                emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
+                        .name("status")
+                        .data(status));
+                if ("READY".equals(status.getStatus())) {
+                    closed.set(true);
+                    emitter.complete();
+                }
+            } catch (Exception ex) {
+                closed.set(true);
+                emitter.completeWithError(ex);
+            }
+        };
+        Runnable unsubscribe = portfolioImportProgressRedisService.subscribe(id, userId, sendStatus);
+        Runnable cleanup = () -> {
+            closed.set(true);
+            unsubscribe.run();
+        };
+        emitter.onCompletion(cleanup);
+        emitter.onTimeout(() -> {
+            cleanup.run();
+            emitter.complete();
+        });
+        emitter.onError(ignored -> cleanup.run());
+        portfolioImportProgressRedisService.get(id, userId).ifPresent(sendStatus);
+        return emitter;
+    }
+
     private PortfolioHistoryResponse toHistoryResponse(String userId, List<PortfolioSnapshotModel> points) {
         PortfolioHistoryStatusResponse status;
         try {

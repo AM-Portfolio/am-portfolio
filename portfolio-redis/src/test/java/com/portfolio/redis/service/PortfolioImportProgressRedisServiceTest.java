@@ -68,4 +68,31 @@ class PortfolioImportProgressRedisServiceTest {
         assertThrows(PortfolioImportProgressRedisService.ProgressWriteException.class,
                 () -> service.recordPortfolioSaved("job-1", "owner", "event-1", 1, 4, true));
     }
+
+    @Test
+    void subscribeNotifiesOwnerAndStopsAfterUnsubscribe() {
+        var service = new PortfolioImportProgressRedisService(redis);
+        var received = new java.util.ArrayList<com.portfolio.model.imports.PortfolioImportStatus>();
+        when(redis.opsForHash()).thenReturn(hashOperations);
+        when(redis.execute(org.mockito.ArgumentMatchers.<RedisScript<Long>>any(),
+                anyList(), any(Object[].class))).thenReturn(1L);
+        when(hashOperations.entries("portfolio:import:job:job-2")).thenReturn(Map.of(
+                "userId", "owner",
+                "importId", "job-2",
+                "status", "PROCESSING",
+                "stage", "SAVING_PORTFOLIOS",
+                "completedPortfolios", "1",
+                "expectedPortfolios", "6",
+                "holdingsCount", "10",
+                "casDocumentReady", "false"));
+
+        Runnable unsubscribe = service.subscribe("job-2", "owner", received::add);
+        service.recordPortfolioSaved("job-2", "owner", "event-1", 6, 10, true);
+        assertEquals(1, received.size());
+        assertEquals(1, received.get(0).getCompletedPortfolios());
+
+        unsubscribe.run();
+        service.recordPortfolioSaved("job-2", "owner", "event-2", 6, 20, true);
+        assertEquals(1, received.size());
+    }
 }

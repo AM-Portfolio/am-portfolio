@@ -7,7 +7,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -58,6 +60,7 @@ public class PortfolioImportProgressRedisService {
     private final StringRedisTemplate redis;
     private record ImportOwner(String userId, String importId) {}
     private final Map<ImportOwner, CompletableFuture<Void>> waiters = new ConcurrentHashMap<>();
+    private final Map<ImportOwner, CopyOnWriteArrayList<Consumer<PortfolioImportStatus>>> subscribers = new ConcurrentHashMap<>();
 
     @Autowired
     public PortfolioImportProgressRedisService(@Nullable RedisConnectionFactory factory) {
@@ -104,8 +107,20 @@ public class PortfolioImportProgressRedisService {
             } else {
                 log.info("[PortfolioImport] recorded importId={} eventType={} completed={} expected={}",
                         importId, type, completed, expectedPortfolios);
-                var waiter = waiters.get(new ImportOwner(userId, importId));
+                var key = new ImportOwner(userId, importId);
+                var waiter = waiters.get(key);
                 if (waiter != null) waiter.complete(null);
+                var listeners = subscribers.get(key);
+                if (listeners != null && !listeners.isEmpty()) {
+                    get(importId, userId).ifPresent(status -> {
+                        for (Consumer<PortfolioImportStatus> listener : listeners) {
+                            try {
+                                listener.accept(status);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    });
+                }
             }
         } catch (Exception e) {
             // Throw so Kafka does not acknowledge an event whose visible progress was lost.
@@ -148,6 +163,22 @@ public class PortfolioImportProgressRedisService {
             future.complete(null);
         }
         return future;
+    }
+
+    /** Subscribe to local progress updates for an import owned by {@code userId}. */
+    public Runnable subscribe(String importId, String userId, Consumer<PortfolioImportStatus> listener) {
+        if (blank(importId) || blank(userId) || listener == null || subscribers.size() >= 1024) {
+            return () -> {};
+        }
+        var key = new ImportOwner(userId, importId);
+        var list = subscribers.computeIfAbsent(key, ignored -> new CopyOnWriteArrayList<>());
+        list.add(listener);
+        return () -> {
+            list.remove(listener);
+            if (list.isEmpty()) {
+                subscribers.remove(key, list);
+            }
+        };
     }
 
     private String jobKey(String importId) { return prefix() + "import:job:" + importId; }
