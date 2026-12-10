@@ -137,7 +137,7 @@ public class PortfolioUpdateConsumerService {
         objectMapper.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     }
 
-    @KafkaListener(topics = "${app.kafka.portfolio.topic:${app.kafka.portfolio.consumer.topic:am-portfolio}}", groupId = "${app.kafka.portfolio.consumer.id:am-portfolio-group-1}", containerFactory = "kafkaListenerContainerFactory", properties = "max.poll.records=1")
+    @KafkaListener(topics = "${app.kafka.portfolio.topic:${app.kafka.portfolio.consumer.topic:am-portfolio}}", groupId = "${app.kafka.portfolio.consumer.id:am-portfolio-group-1}", containerFactory = "kafkaListenerContainerFactory", concurrency = "3", properties = "max.poll.records=1")
     public void consume(
             org.apache.kafka.clients.consumer.ConsumerRecord<String, String> record,
             Acknowledgment acknowledgment) {

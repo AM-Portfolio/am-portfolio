@@ -215,9 +215,11 @@ public class PortfolioMapperv1 {
             if (action == null) {
                 action = tradeEvent.getEquities().get(0).getAction();
             }
-            // Trade Kafka path: map each row then resolve symbol (same as document upload path).
+            BrokerType tradeBroker = resolveBrokerType(tradeEvent.getBrokerType());
+            java.util.Map<String, String> symbolCache = new java.util.HashMap<>();
+            // Trade Kafka path: map each row with per-event symbol deduplication.
             equityModels = tradeEvent.getEquities().stream()
-                    .map(e -> mapTradeEquityToModel(e, resolveBrokerType(tradeEvent.getBrokerType())))
+                    .map(e -> mapTradeEquityToModel(e, tradeBroker, symbolCache))
                     .collect(Collectors.toList());
         }
 
@@ -302,7 +304,9 @@ public class PortfolioMapperv1 {
     }
 
     private EquityModel mapTradeEquityToModel(
-            com.portfolio.model.events.trade.TradeEquityPosition e, BrokerType brokerType) {
+            com.portfolio.model.events.trade.TradeEquityPosition e,
+            BrokerType brokerType,
+            java.util.Map<String, String> symbolCache) {
         EquityModel em = new EquityModel();
         em.setSymbol(e.getSymbol());
         em.setIsin(e.getIsin());
@@ -323,7 +327,18 @@ public class PortfolioMapperv1 {
             em.setAvgBuyingPrice(e.getAvgBuyingPrice() != null ? e.getAvgBuyingPrice().doubleValue() : 0.0);
         }
 
-        return mapEquityModelToAsset(em, brokerType, null, true);
+        String cacheKey = (em.getSymbol() == null ? "" : em.getSymbol().trim())
+                + "|" + (em.getIsin() == null ? "" : em.getIsin().trim());
+        String cached = symbolCache.get(cacheKey);
+        if (cached != null) {
+            em.setSymbol(cached);
+            return mapEquityModelToAsset(em, brokerType, null, false);
+        }
+        EquityModel mapped = mapEquityModelToAsset(em, brokerType, null, true);
+        if (mapped != null && mapped.getSymbol() != null) {
+            symbolCache.put(cacheKey, mapped.getSymbol());
+        }
+        return mapped;
     }
 
     private Double calculateTotalValue(List<EquityModel> equityModels) {
