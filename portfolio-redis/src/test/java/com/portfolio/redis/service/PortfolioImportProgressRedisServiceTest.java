@@ -3,6 +3,7 @@ package com.portfolio.redis.service;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.when;
@@ -16,7 +17,6 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
-import org.springframework.test.util.ReflectionTestUtils;
 
 @ExtendWith(MockitoExtension.class)
 class PortfolioImportProgressRedisServiceTest {
@@ -27,7 +27,6 @@ class PortfolioImportProgressRedisServiceTest {
     @Test
     void savedEventWakesOnlyTheImportOwner() {
         var service = new PortfolioImportProgressRedisService(redis);
-        ReflectionTestUtils.setField(service, "redisEnabled", true);
         when(redis.opsForHash()).thenReturn(hashOperations);
         when(redis.execute(org.mockito.ArgumentMatchers.<RedisScript<Long>>any(),
                 anyList(), any(Object[].class))).thenReturn(1L);
@@ -44,7 +43,6 @@ class PortfolioImportProgressRedisServiceTest {
     @Test
     void statusIsVisibleOnlyToItsOwner() {
         PortfolioImportProgressRedisService service = new PortfolioImportProgressRedisService(redis);
-        ReflectionTestUtils.setField(service, "redisEnabled", true);
         when(redis.opsForHash()).thenReturn(hashOperations);
         when(hashOperations.entries("portfolio:import:job:job-1")).thenReturn(Map.of(
                 "importId", "job-1",
@@ -62,5 +60,12 @@ class PortfolioImportProgressRedisServiceTest {
         assertEquals(2, ownStatus.get().getCompletedPortfolios());
         assertEquals(4, ownStatus.get().getExpectedPortfolios());
         assertFalse(service.get("job-1", "other-user").isPresent());
+    }
+
+    @Test
+    void missingProgressWriteResultMustBeRetried() {
+        var service = new PortfolioImportProgressRedisService(redis);
+        assertThrows(PortfolioImportProgressRedisService.ProgressWriteException.class,
+                () -> service.recordPortfolioSaved("job-1", "owner", "event-1", 1, 4, true));
     }
 }

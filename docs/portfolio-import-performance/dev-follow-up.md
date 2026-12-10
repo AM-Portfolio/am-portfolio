@@ -38,3 +38,24 @@ Both replacement dev pods became Ready and both health endpoints returned 200. T
 - The replay of partition 2 offset 1791 saved its Mongo document at 19:00:18, evicted the in-process holdings cache at 19:00:21, and did not return from heatmap Redis eviction until 19:02:56. The eviction scanned the Redis keyspace for a single owner's keys. The new implementation bumps an owner cache revision with one Redis write. Previous entries expire under their existing TTL.
 - The document listener now fetches one Kafka record per poll and uses the existing batch symbol resolver once per portfolio. The standalone and trade mapper paths retain their original symbol handling.
 - The browser waits on an authenticated, owner-scoped endpoint. After the backend records import progress, it wakes the waiting request. The client re-reads durable status and refreshes the portfolio views once READY is observed. A 12-second server timeout covers missed signals and different replicas. Clients also retain their status polling fallback.
+
+## Dev rollout on 10 December
+
+- Published the locally built Docker image `feature-doc-import-b8be0fdd` to GHCR using chunked uploads. AMCTL deployed Helm revision 49 with the canonical dev Vault overlay.
+- Confirmed the dev service endpoint points to the new Ready pod, running image digest `sha256:116aa7e9bb39b23abbe53a8c5a8abc058dea343a365866218ad2f3fa69739ff2` with zero restarts.
+- Portfolio and extractor health returned HTTP 200. The wait and status routes returned HTTP 401 without a bearer token. The new document consumer joined its Kafka partitions and the startup log check found no consumer poll timeout or progress write failure.
+- The PDF parsed offline into 103 holdings across six portfolio updates and one CAS envelope. A fresh authenticated upload still needs to confirm time to READY, notification delivery, and that the family portfolio IDs match across the portfolio list and Accounts Hub.
+
+## Authenticated baseline on 10 December
+
+- The supplied dev token reached the portfolio service on image `feature-doc-import-b8be0fdd`. The portfolio list and Accounts Hub both returned HTTP 500 on two attempts. The first responses took roughly 4.1 seconds, and the retry took 21.7 seconds.
+- The portfolio logs show MongoDB socket read and server selection timeouts at `mongo.asrax.in:27017`. There is no MongoDB service in the dev Kubernetes cluster. The dashboard overviews endpoint returned HTTP 503, and `am-analysis-dev` has zero replicas and no service endpoints.
+- The test stopped before sending the PDF because the required authenticated reads failed. Time to READY, completion notification delivery, and family portfolio agreement remain unverified on the new image.
+
+## Infrastructure recovery and next authenticated upload
+
+- Scaled `am-analysis-dev` to one replica. Vault initially timed out while mounting secrets. The same pod later completed startup and began serving requests.
+- The authenticated baseline recovered. Portfolio list and Accounts Hub returned HTTP 200 with five matching-family books and 103 holdings each. Dashboard overviews returned HTTP 200 in 29.26 seconds after a previous request timed out.
+- Import `8c11fdb5-63f9-4c18-a415-947bbfcb1db5` returned HTTP 200 in 19.63 seconds with 103 holdings and successfully published its Kafka events. It did not reach READY in the initial 160-second test or the follow-up status checks.
+- Kafka initially rejected the document consumer's attempts to join its group with `NotCoordinatorException`. The consumer later joined and acknowledged queued offsets 1824–1830. One record took 27.15 seconds, including an 18-second ISIN batch and a company-name lookup that reached its five-second timeout.
+- Redis opened its cache circuit during processing. The old progress store accepted a null Lua result from the cache template, allowing acknowledgment without progress. The follow-up patch uses a dedicated Redis template for import state and asks Kafka to retry the record when the progress write fails. A fresh upload is required to verify the follow-up patch.

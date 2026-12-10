@@ -247,6 +247,10 @@ public class PortfolioUpdateConsumerService {
             acknowledgment.acknowledge();
             log.info("Message acknowledged — topic={} partition={} offset={}", topic, partition, offset);
 
+        } catch (PortfolioImportProgressRedisService.ProgressWriteException e) {
+            log.warn("Retrying document event after progress write failure at topic={} partition={} offset={}",
+                    topic, partition, offset);
+            acknowledgment.nack(Duration.ofSeconds(5));
         } catch (Exception e) {
             // Do NOT acknowledge — let Kafka redeliver for retry.
             // The de-duplication key is NOT written on failure, so the retry
@@ -353,7 +357,6 @@ public class PortfolioUpdateConsumerService {
                 warm.warmUserAsync(saved.getOwner());
             }
         }
-        publishUpdate(saved, event.getSource(), event.getPortfolioId());
         if (saved != null && portfolioImportProgressRedisService != null && event.getImportId() != null) {
             int holdingsCount = (event.getEquities() != null ? event.getEquities().size() : 0)
                     + (event.getMutualFunds() != null ? event.getMutualFunds().size() : 0);
@@ -362,6 +365,7 @@ public class PortfolioUpdateConsumerService {
                     event.getImportExpectedPortfolioCount() != null ? event.getImportExpectedPortfolioCount() : 0,
                     holdingsCount, Boolean.TRUE.equals(event.getImportRequiresCasDocument()));
         }
+        publishUpdate(saved, event.getSource(), event.getPortfolioId());
     }
 
     /**

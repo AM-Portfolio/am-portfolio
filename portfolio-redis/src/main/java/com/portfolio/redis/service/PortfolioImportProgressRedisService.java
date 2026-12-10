@@ -10,6 +10,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.lang.Nullable;
@@ -50,9 +52,6 @@ public class PortfolioImportProgressRedisService {
     @Value("${REDIS_KEY_PREFIX:portfolio:}")
     private String redisKeyPrefix;
 
-    @Value("${cache.redis.enabled:true}")
-    private boolean redisEnabled;
-
     @Value("${app.import.progress.ttl-hours:24}")
     private int ttlHours;
 
@@ -60,8 +59,20 @@ public class PortfolioImportProgressRedisService {
     private record ImportOwner(String userId, String importId) {}
     private final Map<ImportOwner, CompletableFuture<Void>> waiters = new ConcurrentHashMap<>();
 
-    public PortfolioImportProgressRedisService(@Nullable StringRedisTemplate redis) {
+    @Autowired
+    public PortfolioImportProgressRedisService(@Nullable RedisConnectionFactory factory) {
+        // Progress is job state. Cache flags and fail-open circuit breakers must not swallow writes.
+        this(factory == null ? null : new StringRedisTemplate(factory));
+    }
+
+    PortfolioImportProgressRedisService(@Nullable StringRedisTemplate redis) {
         this.redis = redis;
+    }
+
+    public static class ProgressWriteException extends RuntimeException {
+        private ProgressWriteException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     public void recordPortfolioSaved(String importId, String userId, String eventId,
@@ -76,7 +87,8 @@ public class PortfolioImportProgressRedisService {
 
     private void record(String importId, String userId, String eventId, int expectedPortfolios,
             boolean requiresCas, String type, int holdingsCount) {
-        if (!usable() || blank(importId) || blank(userId) || blank(eventId) || expectedPortfolios <= 0) return;
+        if (blank(importId) || blank(userId) || blank(eventId) || expectedPortfolios <= 0) return;
+        if (redis == null) throw new ProgressWriteException("Import progress store not configured", null);
         String jobKey = jobKey(importId);
         String eventKey = jobKey + ":events";
         try {
@@ -84,16 +96,21 @@ public class PortfolioImportProgressRedisService {
                     userId, importId, eventId, String.valueOf(expectedPortfolios),
                     String.valueOf(requiresCas), type, String.valueOf(Math.max(0, holdingsCount)),
                     Instant.now().toString(), String.valueOf(Duration.ofHours(Math.max(1, ttlHours)).toSeconds()));
-            if (completed != null && completed < 0) {
+            if (completed == null) {
+                throw new IllegalStateException("Import progress script returned no result");
+            }
+            if (completed < 0) {
                 log.warn("[PortfolioImport] owner mismatch while recording event importId={}", importId);
-            } else if (completed != null) {
+            } else {
+                log.info("[PortfolioImport] recorded importId={} eventType={} completed={} expected={}",
+                        importId, type, completed, expectedPortfolios);
                 var waiter = waiters.get(new ImportOwner(userId, importId));
                 if (waiter != null) waiter.complete(null);
             }
         } catch (Exception e) {
             // Throw so Kafka does not acknowledge an event whose visible progress was lost.
             log.error("[PortfolioImport] progress write failed importId={}", importId, e);
-            throw new IllegalStateException("Import progress write failed", e);
+            throw new ProgressWriteException("Import progress write failed", e);
         }
     }
 
@@ -135,7 +152,7 @@ public class PortfolioImportProgressRedisService {
 
     private String jobKey(String importId) { return prefix() + "import:job:" + importId; }
     private String prefix() { return redisKeyPrefix == null || redisKeyPrefix.isBlank() ? "portfolio:" : redisKeyPrefix; }
-    private boolean usable() { return redisEnabled && redis != null; }
+    private boolean usable() { return redis != null; }
     private static boolean blank(String value) { return value == null || value.isBlank(); }
     private static int integer(Object value) {
         try { return Integer.parseInt(String.valueOf(value)); } catch (Exception ignored) { return 0; }
