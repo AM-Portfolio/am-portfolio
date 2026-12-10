@@ -72,9 +72,24 @@ public class BrokerPortfolioDeleteService {
     }
 
     /**
+     * Direct Mongo id first, then the name-based public id the list API returns.
+     */
+    private PortfolioModelV1 resolveOwnedPortfolio(UUID publicId, String ownerId) {
+        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(publicId);
+        if (portfolio != null) {
+            return portfolio;
+        }
+        return portfolioService.findByOwnerAndPublicId(ownerId, publicId);
+    }
+
+    /**
      * Ownership + broker-kind check used by internal verify and before delete.
      */
     public void assertOwnedBrokerPortfolio(String portfolioId, String ownerId) {
+        requireOwnedBrokerPortfolio(portfolioId, ownerId);
+    }
+
+    private PortfolioModelV1 requireOwnedBrokerPortfolio(String portfolioId, String ownerId) {
         if (ownerId == null || ownerId.isBlank()) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Missing user");
         }
@@ -85,7 +100,7 @@ public class BrokerPortfolioDeleteService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid portfolioId");
         }
 
-        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
+        PortfolioModelV1 portfolio = resolveOwnedPortfolio(id, ownerId);
         if (portfolio == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Portfolio not found");
         }
@@ -97,6 +112,7 @@ public class BrokerPortfolioDeleteService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                     "Basket portfolios cannot be deleted via broker delete");
         }
+        return portfolio;
     }
 
     /**
@@ -104,18 +120,17 @@ public class BrokerPortfolioDeleteService {
      * @param ownerId     authenticated user id
      */
     public void deleteOwnedPortfolio(String portfolioId, String ownerId) {
-        assertOwnedBrokerPortfolio(portfolioId, ownerId);
+        PortfolioModelV1 portfolio = requireOwnedBrokerPortfolio(portfolioId, ownerId);
         final UUID id = UUID.fromString(portfolioId);
-        PortfolioModelV1 portfolio = portfolioService.getPortfolioById(id);
-        if (portfolio == null) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Portfolio not found");
+
+        if (!portfolioService.deleteByOwnerAndPublicId(ownerId, id)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Portfolio changed before deletion");
         }
 
-        String name = portfolio.getName();
-        String idStr = id.toString();
+        finishBrokerDeletion(ownerId, id.toString(), portfolio.getName());
+    }
 
-        portfolioService.deletePortfolioByIdAndOwner(idStr, ownerId);
-
+    private void finishBrokerDeletion(String ownerId, String idStr, String name) {
         holdingsRedisService.evictPortfolioHoldings(ownerId, idStr);
         summaryRedisService.evictPortfolioSummary(ownerId, idStr);
         if (name != null && !name.isBlank() && !name.equals(idStr)) {
@@ -133,6 +148,18 @@ public class BrokerPortfolioDeleteService {
         }
 
         log.info("Broker portfolio deleted portfolioId={} ownerId={} name={}", idStr, ownerId, name);
+    }
+
+    public void deleteOwnedLegacyPortfolio(String name, String ownerId) {
+        if (ownerId == null || ownerId.isBlank() || name == null || name.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Portfolio name and owner are required");
+        }
+        try {
+            portfolioService.deleteLegacyBrokerByOwnerAndName(ownerId, name)
+                    .ifPresent(id -> finishBrokerDeletion(ownerId, id.toString(), name));
+        } catch (org.springframework.dao.IncorrectResultSizeDataAccessException e) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Multiple portfolios have this name", e);
+        }
     }
 
     /**

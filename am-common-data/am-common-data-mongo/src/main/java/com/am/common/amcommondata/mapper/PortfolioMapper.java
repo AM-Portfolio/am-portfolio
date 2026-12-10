@@ -33,12 +33,20 @@ public class PortfolioMapper {
     @Autowired
     private NpsAssetMapper npsAssetMapper;
 
+    /**
+     * Id the API and UI use. Mongo {@code _id} is kept when it is already a UUID;
+     * ObjectId and other strings become a stable name-based UUID (version 3).
+     */
+    public UUID toPublicId(String documentId) {
+        return parseOrGenerateUUID(documentId);
+    }
+
     private UUID parseOrGenerateUUID(String id) {
         if (id == null) return null;
         try {
             return UUID.fromString(id);
         } catch (IllegalArgumentException e) {
-            return UUID.nameUUIDFromBytes(id.getBytes());
+            return UUID.nameUUIDFromBytes(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
     }
 
