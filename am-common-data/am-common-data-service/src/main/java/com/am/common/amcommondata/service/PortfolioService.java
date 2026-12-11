@@ -22,6 +22,9 @@ public interface PortfolioService {
 
     java.util.Optional<UUID> deleteLegacyBrokerByOwnerAndName(String ownerId, String name);
 
+    /** Deletes all owner-owned BROKER documents sharing a legacy display-name identity. */
+    List<UUID> deleteLegacyBrokerPortfoliosByOwnerAndName(String ownerId, String name);
+
     void deletePortfolioByIdAndOwner(String id, String owner);
     PortfolioModelV1 createPortfolio(PortfolioModelV1 portfolio);
     PortfolioModelV1 createBasketPortfolio(PortfolioModelV1 portfolio);

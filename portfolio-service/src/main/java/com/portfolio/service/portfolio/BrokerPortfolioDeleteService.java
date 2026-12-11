@@ -42,6 +42,8 @@ public class BrokerPortfolioDeleteService {
     private final PortfolioDeleteNotifier deleteNotifier;
     @Nullable
     private final com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService;
+    @Nullable
+    private final com.portfolio.service.NewUserPortfolioFallbackService newUserPortfolioFallbackService;
 
     public BrokerPortfolioDeleteService(
             PortfolioService portfolioService,
@@ -49,13 +51,15 @@ public class BrokerPortfolioDeleteService {
             @Autowired(required = false) PortfolioSummaryRedisService summaryRedisService,
             @Autowired(required = false) PortfolioIntelligenceRedisService intelligenceRedisService,
             @Autowired(required = false) PortfolioDeleteNotifier deleteNotifier,
-            @Autowired(required = false) com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService) {
+            @Autowired(required = false) com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService,
+            @Autowired(required = false) com.portfolio.service.NewUserPortfolioFallbackService newUserPortfolioFallbackService) {
         this.portfolioService = portfolioService;
         this.holdingsRedisService = holdingsRedisService;
         this.summaryRedisService = summaryRedisService;
         this.intelligenceRedisService = intelligenceRedisService;
         this.deleteNotifier = deleteNotifier;
         this.cacheInvalidationService = cacheInvalidationService;
+        this.newUserPortfolioFallbackService = newUserPortfolioFallbackService;
     }
 
     /**
@@ -140,6 +144,14 @@ public class BrokerPortfolioDeleteService {
     }
 
     private void finishBrokerDeletion(String ownerId, String idStr, String name, String familyMemberId) {
+        // The portfolio list and Demo eligibility are cached in-process for 30s.
+        // A deletion must clear both before the next list read, otherwise the
+        // deleted broker card can linger and Demo remains hidden after the last
+        // real broker is removed.
+        if (newUserPortfolioFallbackService != null) {
+            newUserPortfolioFallbackService.evictListCache(ownerId);
+        }
+
         // Phase 2.2 Sprint 1: Use centralized cache invalidation if available
         if (cacheInvalidationService != null) {
             cacheInvalidationService.invalidateAfterBookDelete(ownerId, idStr, name, familyMemberId);
@@ -177,10 +189,24 @@ public class BrokerPortfolioDeleteService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Portfolio name and owner are required");
         }
         try {
-            portfolioService.deleteLegacyBrokerByOwnerAndName(ownerId, name)
-                    .ifPresent(id -> finishBrokerDeletion(ownerId, id.toString(), name, null));
+            List<UUID> deletedIds = portfolioService.deleteLegacyBrokerPortfoliosByOwnerAndName(ownerId, name);
+            if (deletedIds.isEmpty()) {
+                // A retry after a partially completed delete can find no Mongo
+                // rows but still needs to clear cached list/Demo eligibility.
+                if (newUserPortfolioFallbackService != null) {
+                    newUserPortfolioFallbackService.evictListCache(ownerId);
+                }
+                log.info("No owner-owned broker portfolio found for legacy name delete");
+            } else {
+                for (UUID id : deletedIds) {
+                    finishBrokerDeletion(ownerId, id.toString(), name, null);
+                }
+            }
         } catch (org.springframework.dao.IncorrectResultSizeDataAccessException e) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Multiple portfolios have this name", e);
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Unable to safely resolve legacy portfolio name", e);
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Portfolio name matches multiple portfolio identities; delete by portfolio ID", e);
         }
     }
 

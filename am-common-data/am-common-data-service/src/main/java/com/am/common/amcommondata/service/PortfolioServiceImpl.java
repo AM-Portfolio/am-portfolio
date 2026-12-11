@@ -255,6 +255,50 @@ public class PortfolioServiceImpl implements PortfolioService {
         return java.util.Optional.of(publicId);
     }
 
+    @Override
+    @Transactional
+    public List<UUID> deleteLegacyBrokerPortfoliosByOwnerAndName(String ownerId, String name) {
+        if (ownerId == null || ownerId.isBlank() || name == null || name.isBlank()) {
+            return List.of();
+        }
+        List<PortfolioDocument> matches = portfolioDocumentRepository.findByOwnerAndName(ownerId, name).stream()
+                .filter(document -> PortfolioKind.isBroker(document.getPortfolioKind()))
+                .toList();
+        if (matches.isEmpty()) {
+            return List.of();
+        }
+
+        // A legacy delete event carries only owner + display name. If that name
+        // spans family members, broker types, or demat accounts, the event cannot
+        // safely identify which book was requested. Refuse the ambiguous delete
+        // instead of removing another portfolio.
+        long portfolioScopes = matches.stream()
+                .map(document -> String.join("|",
+                        document.getFamilyMemberId() == null || document.getFamilyMemberId().isBlank()
+                                ? "__PRIMARY__"
+                                : document.getFamilyMemberId().trim(),
+                        document.getBrokerType() == null ? "__UNKNOWN_BROKER__" : document.getBrokerType().name(),
+                        document.getDematBoid() == null || document.getDematBoid().isBlank()
+                                ? "__NO_DEMAT__"
+                                : document.getDematBoid().trim()))
+                .distinct()
+                .count();
+        if (portfolioScopes > 1) {
+            throw new IllegalArgumentException("Portfolio name is ambiguous across portfolio identities");
+        }
+
+        List<UUID> publicIds = matches.stream()
+                .map(PortfolioDocument::getId)
+                .filter(java.util.Objects::nonNull)
+                .map(portfolioMapper::toPublicId)
+                .toList();
+        matches.forEach(document -> {
+            refuseDemoTemplateWrite(document.getId());
+            portfolioDocumentRepository.delete(document);
+        });
+        return publicIds;
+    }
+
     private PortfolioDocument findOwnedDocumentByPublicId(String ownerId, UUID publicId) {
         if (ownerId == null || ownerId.isBlank() || publicId == null) {
             return null;

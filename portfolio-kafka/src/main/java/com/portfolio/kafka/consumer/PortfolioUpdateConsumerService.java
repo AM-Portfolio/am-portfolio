@@ -30,6 +30,7 @@ import com.portfolio.service.cas.CasImportService;
 import com.portfolio.service.family.FamilyMemberService;
 import com.portfolio.service.nps.NpsImportService;
 import com.portfolio.service.intraday.IntradayCandleWarmService;
+import com.portfolio.service.portfolio.BrokerPortfolioDeleteService;
 import com.am.common.amcommondata.model.family.FamilyMember;
 import com.portfolio.service.portfolio.PortfolioHoldingsService;
 import com.portfolio.service.portfolio.PortfolioIntradayService;
@@ -101,6 +102,7 @@ public class PortfolioUpdateConsumerService {
     private final PortfolioMapperv1 portfolioMapper;
     private final PortfolioService portfolioService;
     private final PortfolioEventPublisher portfolioEventPublisher;
+    private final BrokerPortfolioDeleteService brokerPortfolioDeleteService;
     @org.springframework.lang.Nullable
     private final PortfolioHoldingsRedisService portfolioHoldingsRedisService;
     @org.springframework.lang.Nullable
@@ -462,8 +464,7 @@ public class PortfolioUpdateConsumerService {
 
         if ("DELETE_PORTFOLIO".equals(portfolioModel.getLastTradeAction())) {
             String owner = portfolioModel.getOwner();
-            // Trade payload: id = Mongo UUID, portfolioId field = human name (see
-            // PortfolioSyncEvent).
+            // Trade payload: id = public portfolio UUID, portfolioId = display name.
             String portfolioName = event.getPortfolioId();
             String portfolioUuid = null;
             if (event.getId() != null && !event.getId().isBlank()) {
@@ -473,54 +474,35 @@ public class PortfolioUpdateConsumerService {
                     log.warn("DELETE_PORTFOLIO event.id is not a UUID: {}", event.getId());
                 }
             }
-            if (portfolioUuid == null && portfolioModel.getId() != null) {
-                portfolioUuid = portfolioModel.getId().toString();
-            }
-
-            String idToDelete = portfolioUuid != null ? portfolioUuid : portfolioName;
             if (owner == null || owner.isBlank()) {
                 log.warn("Skipping DELETE_PORTFOLIO: owner is null for name={} uuid={}", portfolioName, portfolioUuid);
                 return;
             }
-            if (idToDelete == null || idToDelete.isBlank()) {
+            if (portfolioUuid == null && (portfolioName == null || portfolioName.isBlank())) {
                 log.warn("Skipping DELETE_PORTFOLIO: no id/name to delete for owner={}", owner);
                 return;
             }
 
-            log.info("Deleting portfolio name={} uuid={} for user={} based on DELETE_PORTFOLIO action",
-                    portfolioName, portfolioUuid, owner);
-            portfolioService.deletePortfolioByIdAndOwner(idToDelete, owner);
-
             if (portfolioUuid != null) {
-                if (portfolioHoldingsRedisService != null)
-                    portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioUuid);
-                if (portfolioSummaryRedisService != null)
-                    portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioUuid);
-                if (portfolioHeatmapRedisService != null)
-                    portfolioHeatmapRedisService.evictForUser(owner);
-                if (portfolioIntelligenceRedisService != null) {
-                    portfolioIntelligenceRedisService.evict(portfolioUuid);
-                    portfolioIntelligenceRedisService.evictAggregateForUser(owner);
+                brokerPortfolioDeleteService.deleteOwnedPortfolio(portfolioUuid, owner);
+            } else {
+                // Legacy Trade books identify the source by its display name. Resolve
+                // and delete the exact owner's broker document through the same path as
+                // HTTP deletion so cache eviction and canonical DELETE fan-out are not
+                // skipped when event.id is not a UUID.
+                try {
+                    brokerPortfolioDeleteService.deleteOwnedLegacyPortfolio(portfolioName, owner);
+                } catch (org.springframework.web.server.ResponseStatusException e) {
+                    if (e.getStatusCode().value() != 409) {
+                        throw e;
+                    }
+                    // The legacy event does not carry familyMemberId. Acknowledge an
+                    // ambiguous name instead of retrying forever or deleting a family
+                    // member's book. The owner can retry through the ID-based endpoint.
+                    log.error("Skipping ambiguous legacy portfolio delete; owner={} name={} requires portfolio ID",
+                            owner, portfolioName);
                 }
             }
-            if (portfolioName != null && !portfolioName.isBlank()
-                    && (portfolioUuid == null || !portfolioName.equals(portfolioUuid))) {
-                if (portfolioHoldingsRedisService != null)
-                    portfolioHoldingsRedisService.evictPortfolioHoldings(owner, portfolioName);
-                if (portfolioSummaryRedisService != null)
-                    portfolioSummaryRedisService.evictPortfolioSummary(owner, portfolioName);
-            }
-
-            // Always fan-out DELETE when we have a UUID so analysis cannot stay stale after
-            // Mongo miss.
-            if (portfolioUuid != null) {
-                portfolioEventPublisher.publishPortfolioDelete(
-                        owner, portfolioUuid, portfolioName, event.getSource());
-            } else {
-                log.warn("DELETE_PORTFOLIO: no UUID — Mongo delete attempted by name={} but outbound DELETE skipped",
-                        portfolioName);
-            }
-            log.info("Portfolio deletion complete for name={} uuid={} owner={}", portfolioName, portfolioUuid, owner);
             return;
         }
 
