@@ -528,6 +528,9 @@ public class PortfolioOverviewService {
         }
         if (equityHoldings == null) {
             equityHoldings = portfolioHoldingsService.getHoldings(portfolios);
+            if (equityHoldings != null && !equityHoldings.isEmpty()) {
+                portfolioCalculator.enrichHoldings(equityHoldings);
+            }
         }
 
         var investmentValue = equityHoldings.stream()
