@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.portfolio.kafka.publisher.PortfolioEventPublisher;
 import org.springframework.context.annotation.Lazy;
 import com.portfolio.redis.service.PortfolioHoldingsRedisService;
+import com.portfolio.redis.service.PortfolioImportProgressRedisService;
 import com.portfolio.service.accounts.AccountsHubService;
 import com.portfolio.service.cas.CasImportService;
 import com.portfolio.service.family.FamilyMemberService;
@@ -103,6 +104,8 @@ public class PortfolioUpdateConsumerService {
     @org.springframework.lang.Nullable
     private final PortfolioHoldingsRedisService portfolioHoldingsRedisService;
     @org.springframework.lang.Nullable
+    private final PortfolioImportProgressRedisService portfolioImportProgressRedisService;
+    @org.springframework.lang.Nullable
     private final com.portfolio.redis.service.PortfolioSummaryRedisService portfolioSummaryRedisService;
     @org.springframework.lang.Nullable
     private final com.portfolio.redis.service.PortfolioHeatmapRedisService portfolioHeatmapRedisService;
@@ -134,7 +137,7 @@ public class PortfolioUpdateConsumerService {
         objectMapper.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     }
 
-    @KafkaListener(topics = "${app.kafka.portfolio.topic:${app.kafka.portfolio.consumer.topic:am-portfolio}}", groupId = "${app.kafka.portfolio.consumer.id:am-portfolio-group-1}", containerFactory = "kafkaListenerContainerFactory")
+    @KafkaListener(topics = "${app.kafka.portfolio.topic:${app.kafka.portfolio.consumer.topic:am-portfolio}}", groupId = "${app.kafka.portfolio.consumer.id:am-portfolio-group-1}", containerFactory = "kafkaListenerContainerFactory", concurrency = "3", properties = "max.poll.records=1")
     public void consume(
             org.apache.kafka.clients.consumer.ConsumerRecord<String, String> record,
             Acknowledgment acknowledgment) {
@@ -195,6 +198,12 @@ public class PortfolioUpdateConsumerService {
                     portfolioHoldingsService.evictPaintCacheForUser(event.getUserId());
                     AccountsHubService.invalidateXirrCache(event.getUserId());
                 }
+                if (portfolioImportProgressRedisService != null && event.getImportId() != null) {
+                    portfolioImportProgressRedisService.recordCasDocumentSaved(
+                            event.getImportId(), event.getUserId(), event.getId() != null ? event.getId().toString() : null,
+                            event.getImportExpectedPortfolioCount() != null ? event.getImportExpectedPortfolioCount() : 0,
+                            Boolean.TRUE.equals(event.getImportRequiresCasDocument()));
+                }
                 markProcessed(dedupKey);
 
             } else if ("NPS_DOCUMENT".equals(eventType)) {
@@ -238,6 +247,10 @@ public class PortfolioUpdateConsumerService {
             acknowledgment.acknowledge();
             log.info("Message acknowledged — topic={} partition={} offset={}", topic, partition, offset);
 
+        } catch (PortfolioImportProgressRedisService.ProgressWriteException e) {
+            log.warn("Retrying document event after progress write failure at topic={} partition={} offset={}",
+                    topic, partition, offset);
+            acknowledgment.nack(Duration.ofSeconds(5));
         } catch (Exception e) {
             // Do NOT acknowledge — let Kafka redeliver for retry.
             // The de-duplication key is NOT written on failure, so the retry
@@ -301,7 +314,7 @@ public class PortfolioUpdateConsumerService {
                     event.getPortfolioId(), event.getBrokerType());
             return;
         }
-        PortfolioModelV1 portfolioModel = portfolioMapper.toPortfolioModelV1(event);
+        PortfolioModelV1 portfolioModel = portfolioMapper.mapDocumentForBatchNormalization(event);
         // Batch ISIN→ticker normalize (same as HTTP /sync) before persist.
         // Must not block Mongo upsert + trade fan-out if Market Data is slow/down.
         try {
@@ -312,6 +325,7 @@ public class PortfolioUpdateConsumerService {
         }
         PortfolioModelV1 saved = portfolioService.upsertDocumentPortfolio(portfolioModel);
         if (saved != null && saved.getOwner() != null) {
+            AccountsHubService.invalidateXirrCache(saved.getOwner());
             String portfolioId = saved.getId() != null ? saved.getId().toString() : null;
             if (portfolioHoldingsRedisService != null) {
                 portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);
@@ -333,11 +347,23 @@ public class PortfolioUpdateConsumerService {
             }
             if (activeMarketSymbolPublisher != null)
                 activeMarketSymbolPublisher.publishFromPortfolio(saved);
-            enqueueDocumentHistoryAndWarmIntraday(saved, portfolioId);
+            CompletableFuture.runAsync(() -> enqueueDocumentHistoryAndWarmIntraday(saved, portfolioId))
+                    .exceptionally(error -> {
+                        log.warn("[DOC] Chart warmup failed for portfolioId={}", portfolioId, error);
+                        return null;
+                    });
             PortfolioSummaryWarmService warm = summaryWarmService.getIfAvailable();
             if (warm != null) {
                 warm.warmUserAsync(saved.getOwner());
             }
+        }
+        if (saved != null && portfolioImportProgressRedisService != null && event.getImportId() != null) {
+            int holdingsCount = (event.getEquities() != null ? event.getEquities().size() : 0)
+                    + (event.getMutualFunds() != null ? event.getMutualFunds().size() : 0);
+            portfolioImportProgressRedisService.recordPortfolioSaved(
+                    event.getImportId(), saved.getOwner(), event.getId() != null ? event.getId().toString() : null,
+                    event.getImportExpectedPortfolioCount() != null ? event.getImportExpectedPortfolioCount() : 0,
+                    holdingsCount, Boolean.TRUE.equals(event.getImportRequiresCasDocument()));
         }
         publishUpdate(saved, event.getSource(), event.getPortfolioId());
     }

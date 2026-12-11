@@ -27,6 +27,9 @@ public class PortfolioHeatmapRedisService {
     private final RedisTemplate<String, Heatmap> portfolioHeatmapRedisTemplate;
     private final ObjectProvider<CashSessionClock> cashSessionClock;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.data.redis.core.StringRedisTemplate heatmapVersions;
+
     @Value("${spring.data.redis.portfolio-heatmap.key-prefix:${REDIS_KEY_PREFIX:portfolio:}heatmap:}")
     private String portfolioHeatmapKeyPrefix;
 
@@ -54,10 +57,9 @@ public class PortfolioHeatmapRedisService {
         log.info("Starting async caching of portfolio heatmap - Portfolio: {}, Interval: {}",
                 portfolioId, interval != null ? interval.getTimeFrame() : "null");
 
-        String key = buildKey(portfolioId, interval, userId, persona);
-        log.debug("Generated cache key: {} for portfolio: {}", key, portfolioId);
-
+        String key = null;
         try {
+            key = buildKey(portfolioId, interval, userId, persona);
             Duration ttl = resolveTtl();
             log.debug("Setting cache with TTL: {} seconds for key: {}", ttl.getSeconds(), key);
             portfolioHeatmapRedisTemplate.opsForValue().set(key, heatmap, ttl);
@@ -100,10 +102,9 @@ public class PortfolioHeatmapRedisService {
         log.info("Retrieving latest portfolio heatmap - Portfolio: {}, Interval: {}",
                 portfolioId, interval != null ? interval.getTimeFrame() : "null");
 
-        String key = buildKey(portfolioId, interval, userId, persona);
-        log.debug("Generated cache key: {} for portfolio: {}", key, portfolioId);
-
+        String key = null;
         try {
+            key = buildKey(portfolioId, interval, userId, persona);
             Heatmap heatmap = portfolioHeatmapRedisTemplate.opsForValue().get(key);
 
             if (heatmap != null && heatmap.getSectors() != null && !heatmap.getSectors().isEmpty()) {
@@ -147,7 +148,9 @@ public class PortfolioHeatmapRedisService {
         String ownerPart = (owner != null && !owner.isBlank()) ? owner : "anon";
         String personaKey = (personaPart != null && !personaPart.isBlank()) ? personaPart.trim() : "household";
         // sec4: user+persona scoped so All-portfolios ALL id cannot leak across users.
-        String key = portfolioHeatmapKeyPrefix + "sec4:" + ownerPart + ":" + personaKey + ":" + portfolioId
+        String revision = heatmapVersions.opsForValue().get(versionKey(ownerPart));
+        String key = portfolioHeatmapKeyPrefix + "sec5:" + ownerPart + ":"
+                + (revision == null ? "initial" : revision) + ":" + personaKey + ":" + portfolioId
                 + ":" + intervalCode + ":" + fromDate + ":" + toDate + ":scope:" + scope;
         log.trace("Built cache key: {} for portfolio: {}, interval: {}, from: {}, to: {}, scope: {}",
                 key, portfolioId, intervalCode, fromDate, toDate, scope);
@@ -159,21 +162,15 @@ public class PortfolioHeatmapRedisService {
             return;
         }
         try {
-            String pattern = portfolioHeatmapKeyPrefix + "sec4:" + userId + ":*";
-            java.util.List<String> matched = new java.util.ArrayList<>();
-            var scanOptions = org.springframework.data.redis.core.ScanOptions.scanOptions()
-                    .match(pattern)
-                    .count(200)
-                    .build();
-            try (var cursor = portfolioHeatmapRedisTemplate.scan(scanOptions)) {
-                cursor.forEachRemaining(matched::add);
-            }
-            if (!matched.isEmpty()) {
-                portfolioHeatmapRedisTemplate.delete(matched);
-                log.info("Evicted {} heatmap cache keys for user {}", matched.size(), userId);
-            }
+            heatmapVersions.opsForValue().set(versionKey(userId),
+                    java.util.UUID.randomUUID().toString(),
+                    Duration.ofSeconds(Math.max(900L, portfolioHeatmapTtl == null ? 900L : portfolioHeatmapTtl) + 60));
         } catch (Throwable e) {
             log.warn("Heatmap evict failed for user {}: {}", userId, e.getMessage());
         }
+    }
+
+    private String versionKey(String owner) {
+        return portfolioHeatmapKeyPrefix + "version:" + owner;
     }
 }

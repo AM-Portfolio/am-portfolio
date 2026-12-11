@@ -819,14 +819,15 @@ public class PortfolioCalculator {
     public PortfolioSummaryV1 calculateSummary(List<EquityHoldings> enrichedHoldings, double totalInvestmentValue) {
         double currentValue = enrichedHoldings.stream()
                 .mapToDouble(h -> {
-                    if (h.getCurrentValue() != null) {
+                    if (h.getCurrentPrice() != null && h.getCurrentPrice() > 0
+                            && h.getQuantity() != null && h.getQuantity() > 0) {
+                        return h.getCurrentPrice() * h.getQuantity();
+                    }
+                    if (h.getCurrentValue() != null && h.getCurrentValue() > 0) {
                         return h.getCurrentValue();
                     }
                     if (h.getInvestmentCost() != null && h.getInvestmentCost() > 0) {
                         return h.getInvestmentCost();
-                    }
-                    if (h.getCurrentPrice() != null && h.getQuantity() != null) {
-                        return h.getCurrentPrice() * h.getQuantity();
                     }
                     return 0.0;
                 })

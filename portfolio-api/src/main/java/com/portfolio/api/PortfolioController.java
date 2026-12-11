@@ -27,6 +27,7 @@ import com.portfolio.model.history.HistoryJobPhase;
 import com.portfolio.model.history.HistoryStatus;
 import com.portfolio.model.history.PortfolioHistoryResponse;
 import com.portfolio.model.history.PortfolioHistoryStatusResponse;
+import com.portfolio.model.imports.PortfolioImportStatus;
 import com.portfolio.model.portfolio.IntradayDataPoint;
 import com.portfolio.model.portfolio.PortfolioAnalysis;
 import com.portfolio.model.portfolio.PortfolioHoldings;
@@ -34,6 +35,7 @@ import com.portfolio.model.portfolio.v1.PortfolioSummaryV1;
 import com.portfolio.redis.service.ActiveMarketSymbolPublisher;
 import com.portfolio.redis.service.PortfolioHoldingsRedisService;
 import com.portfolio.redis.service.PortfolioIntelligenceRedisService;
+import com.portfolio.redis.service.PortfolioImportProgressRedisService;
 import com.portfolio.redis.service.PortfolioSummaryRedisService;
 import com.portfolio.service.NewUserPortfolioFallbackService;
 import com.portfolio.service.PortfolioDashboardService;
@@ -93,6 +95,7 @@ public class PortfolioController {
     private final PortfolioSnapshotService portfolioSnapshotService;
     private final SnapshotCatchUpService snapshotCatchUpService;
     private final PortfolioHistoryJobService portfolioHistoryJobService;
+    private final PortfolioImportProgressRedisService portfolioImportProgressRedisService;
     private final PortfolioIntradayService portfolioIntradayService;
     @org.springframework.lang.Nullable
     private final ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
@@ -847,6 +850,66 @@ public class PortfolioController {
         NewUserPortfolioFallbackService.DemoResolution res = newUserPortfolioFallbackService.resolveRequest(userId,
                 null);
         return ResponseEntity.ok(portfolioHistoryJobService.getStatus(res.userId()));
+    }
+
+    @Operation(summary = "Get portfolio document import progress", description = "Returns progress for an import owned by the authenticated user.", operationId = "getPortfolioImportStatus")
+    @ApiResponses(value = {
+            @ApiResponse(responseCode = "200", description = "Import progress"),
+            @ApiResponse(responseCode = "404", description = "Import not found or not owned")
+    })
+    @GetMapping("/imports/{importId}/status")
+    public ResponseEntity<PortfolioImportStatus> getPortfolioImportStatus(@PathVariable String importId) {
+        String userId = UserContext.getUserIdOrThrow();
+        return portfolioImportProgressRedisService.get(importId, userId)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.notFound().build());
+    }
+
+    @Operation(summary = "Wait for a portfolio import status update")
+    @GetMapping("/imports/{importId}/wait")
+    public java.util.concurrent.CompletableFuture<ResponseEntity<Void>> waitForPortfolioImport(
+            @PathVariable java.util.UUID importId) {
+        String userId = UserContext.getUserIdOrThrow();
+        return portfolioImportProgressRedisService.waitForChange(importId.toString(), userId)
+                .thenApply(ignored -> ResponseEntity.noContent().build());
+    }
+
+    @Operation(summary = "Stream portfolio import progress via SSE")
+    @GetMapping(value = "/imports/{importId}/events", produces = org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE)
+    public org.springframework.web.servlet.mvc.method.annotation.SseEmitter streamPortfolioImport(
+            @PathVariable java.util.UUID importId) {
+        String userId = UserContext.getUserIdOrThrow();
+        String id = importId.toString();
+        var emitter = new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(60_000L);
+        var closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.function.Consumer<PortfolioImportStatus> sendStatus = status -> {
+            if (closed.get()) return;
+            try {
+                emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
+                        .name("status")
+                        .data(status));
+                if ("READY".equals(status.getStatus())) {
+                    closed.set(true);
+                    emitter.complete();
+                }
+            } catch (Exception ex) {
+                closed.set(true);
+                emitter.completeWithError(ex);
+            }
+        };
+        Runnable unsubscribe = portfolioImportProgressRedisService.subscribe(id, userId, sendStatus);
+        Runnable cleanup = () -> {
+            closed.set(true);
+            unsubscribe.run();
+        };
+        emitter.onCompletion(cleanup);
+        emitter.onTimeout(() -> {
+            cleanup.run();
+            emitter.complete();
+        });
+        emitter.onError(ignored -> cleanup.run());
+        portfolioImportProgressRedisService.get(id, userId).ifPresent(sendStatus);
+        return emitter;
     }
 
     private PortfolioHistoryResponse toHistoryResponse(String userId, List<PortfolioSnapshotModel> points) {
