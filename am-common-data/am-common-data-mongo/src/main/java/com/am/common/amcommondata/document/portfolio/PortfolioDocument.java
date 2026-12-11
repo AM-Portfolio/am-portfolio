@@ -106,6 +106,10 @@ public class PortfolioDocument extends BaseDocument {
     @Field("portfolioKind")
     private PortfolioKind portfolioKind;
 
+    /** Closed-only trade imports have no live assets but still replace the personal Demo. */
+    @Field("closedTradeImport")
+    private Boolean closedTradeImport;
+
     /** PR56 nested basket metadata; legacy flat fields below remain for dual-read. */
     @Field("basket")
     private BasketPortfolioDocument basket;

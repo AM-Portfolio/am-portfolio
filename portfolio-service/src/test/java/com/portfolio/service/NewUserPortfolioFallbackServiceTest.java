@@ -122,6 +122,19 @@ class NewUserPortfolioFallbackServiceTest {
     }
 
     @Test
+    void closedOnlyTradeImport_softHidesPersonalDemoWithoutLiveHoldings() {
+        UUID demoId = UUID.randomUUID();
+        PortfolioModelV1 demo = PortfolioModelV1.builder()
+                .id(demoId).owner(USER).portfolioKind(PortfolioKind.DEMO).build();
+        when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(List.of(demo));
+        when(portfolioService.hasClosedTradeImport(USER)).thenReturn(true);
+
+        assertThat(service.ensurePersonalDemoLifecycle(USER)).isNull();
+        verify(portfolioService).softDeletePortfolio(demoId.toString(), USER);
+        verify(portfolioService, never()).createPortfolio(any());
+    }
+
+    @Test
     void afterBrokerGone_reClonesDemo() {
         UUID personalId = UUID.fromString("dddddddd-dddd-dddd-dddd-dddddddddddd");
         PortfolioModelV1 template = PortfolioModelV1.builder()

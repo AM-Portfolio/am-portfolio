@@ -117,17 +117,20 @@ class PortfolioServiceImplTradeIdentityTest {
     }
 
     @Test
-    void updateTradePortfolio_emptyClosedImportDoesNotCreateBrokerShell() {
+    void updateTradePortfolio_emptyClosedImportCreatesHiddenHistoryMarker() {
         UUID id = UUID.fromString("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb");
         PortfolioModelV1 incoming = emptyTradeBook(id);
         when(portfolioDocumentRepository.findById(id.toString())).thenReturn(Optional.empty());
         when(portfolioDocumentRepository.findByOwnerAndBrokerType("user-1", BrokerType.ZERODHA))
                 .thenReturn(List.of());
 
-        var result = portfolioService.updateTradePortfolio(incoming);
+        stubMapperRoundTrip();
+        portfolioService.updateTradePortfolio(incoming);
 
-        org.junit.jupiter.api.Assertions.assertNull(result);
-        verify(portfolioDocumentRepository, never()).save(any());
+        ArgumentCaptor<PortfolioDocument> captor = ArgumentCaptor.forClass(PortfolioDocument.class);
+        verify(portfolioDocumentRepository).save(captor.capture());
+        assertEquals(PortfolioKind.DELETED, captor.getValue().getPortfolioKind());
+        assertEquals(true, captor.getValue().getClosedTradeImport());
     }
 
     @Test
@@ -142,6 +145,7 @@ class PortfolioServiceImplTradeIdentityTest {
         ArgumentCaptor<PortfolioDocument> captor = ArgumentCaptor.forClass(PortfolioDocument.class);
         verify(portfolioDocumentRepository).save(captor.capture());
         assertEquals(PortfolioKind.DELETED, captor.getValue().getPortfolioKind());
+        assertEquals(true, captor.getValue().getClosedTradeImport());
         assertEquals(0.0, captor.getValue().getTotalValue());
     }
 
@@ -150,6 +154,7 @@ class PortfolioServiceImplTradeIdentityTest {
         UUID id = UUID.fromString("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb");
         PortfolioDocument hidden = brokerDoc(id.toString(), "Zerodha", BrokerType.ZERODHA, null, null);
         hidden.setPortfolioKind(PortfolioKind.DELETED);
+        hidden.setClosedTradeImport(true);
         when(portfolioDocumentRepository.findById(id.toString())).thenReturn(Optional.of(hidden));
         stubMapperRoundTrip();
 
@@ -158,8 +163,26 @@ class PortfolioServiceImplTradeIdentityTest {
         ArgumentCaptor<PortfolioDocument> captor = ArgumentCaptor.forClass(PortfolioDocument.class);
         verify(portfolioDocumentRepository).save(captor.capture());
         assertEquals(PortfolioKind.BROKER, captor.getValue().getPortfolioKind());
+        assertEquals(false, captor.getValue().getClosedTradeImport());
         assertEquals(com.am.common.amcommondata.model.enums.DocumentStatus.ACTIVE,
                 captor.getValue().getStatus());
+    }
+
+    @Test
+    void closedOnlyMarkerStopsSuppressingDemoAfterOwnerScopedDelete() {
+        UUID id = UUID.randomUUID();
+        PortfolioDocument marker = brokerDoc(id.toString(), "Zerodha", BrokerType.ZERODHA, null, null);
+        marker.setPortfolioKind(PortfolioKind.DELETED);
+        marker.setClosedTradeImport(true);
+        when(portfolioDocumentRepository.existsByOwnerAndClosedTradeImportTrue("user-1"))
+                .thenReturn(true, false);
+        when(portfolioDocumentRepository.findByOwner("user-1")).thenReturn(List.of(marker));
+        when(portfolioMapper.toPublicId(id.toString())).thenReturn(id);
+
+        assertEquals(true, portfolioService.hasClosedTradeImport("user-1"));
+        assertEquals(true, portfolioService.deleteByOwnerAndPublicId("user-1", id));
+        verify(portfolioDocumentRepository).delete(marker);
+        assertEquals(false, portfolioService.hasClosedTradeImport("user-1"));
     }
 
     private void stubMapperRoundTrip() {

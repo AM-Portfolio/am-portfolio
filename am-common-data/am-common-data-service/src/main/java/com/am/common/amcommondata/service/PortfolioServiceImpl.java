@@ -70,6 +70,12 @@ public class PortfolioServiceImpl implements PortfolioService {
         return collapseBrokerModelsForDisplay(all);
     }
 
+    @Override
+    public boolean hasClosedTradeImport(String userId) {
+        return userId != null && !userId.isBlank()
+                && portfolioDocumentRepository.existsByOwnerAndClosedTradeImportTrue(userId);
+    }
+
     /**
      * One BROKER row per logical identity for API/UI. No Mongo writes.
      */
@@ -240,7 +246,8 @@ public class PortfolioServiceImpl implements PortfolioService {
     @Transactional
     public java.util.Optional<UUID> deleteLegacyBrokerByOwnerAndName(String ownerId, String name) {
         List<PortfolioDocument> matches = portfolioDocumentRepository.findByOwnerAndName(ownerId, name).stream()
-                .filter(document -> PortfolioKind.isBroker(document.getPortfolioKind()))
+                .filter(document -> PortfolioKind.isBroker(document.getPortfolioKind())
+                        || Boolean.TRUE.equals(document.getClosedTradeImport()))
                 .toList();
         if (matches.isEmpty()) {
             return java.util.Optional.empty();
@@ -262,7 +269,8 @@ public class PortfolioServiceImpl implements PortfolioService {
             return List.of();
         }
         List<PortfolioDocument> matches = portfolioDocumentRepository.findByOwnerAndName(ownerId, name).stream()
-                .filter(document -> PortfolioKind.isBroker(document.getPortfolioKind()))
+                .filter(document -> PortfolioKind.isBroker(document.getPortfolioKind())
+                        || Boolean.TRUE.equals(document.getClosedTradeImport()))
                 .toList();
         if (matches.isEmpty()) {
             return List.of();
@@ -337,9 +345,8 @@ public class PortfolioServiceImpl implements PortfolioService {
             doc = resolveExistingTradeIdentityDoc(portfolioModel);
         }
 
-        if (doc == null && isEmptyTradeReplacement(portfolioModel)) {
-            // A closed-only trade import is analysis history, not a current
-            // broker portfolio. Do not create an empty BROKER shell.
+        if (doc == null && PortfolioKind.isPaper(portfolioModel.getPortfolioKind())
+                && isEmptyTradeReplacement(portfolioModel)) {
             return null;
         }
 
@@ -356,6 +363,7 @@ public class PortfolioServiceImpl implements PortfolioService {
             if (PortfolioKind.isPaper(incomingKind)) {
                 doc.setPortfolioKind(PortfolioKind.PAPER);
             } else if (PortfolioKind.isDeleted(doc.getPortfolioKind())
+                    && Boolean.TRUE.equals(doc.getClosedTradeImport())
                     && !isEmptyTradeReplacement(portfolioModel)) {
                 // A later open-position snapshot can reactivate the same broker
                 // identity after an earlier closed-only snapshot hid its shell.
@@ -386,10 +394,14 @@ public class PortfolioServiceImpl implements PortfolioService {
         // Apply trade delta
         applyTradeEquityDelta(doc, portfolioModel);
 
-        if (isEmptyTradeReplacement(portfolioModel) && hasNoCurrentAssets(doc)) {
+        if (!PortfolioKind.isPaper(incomingKind)
+                && isEmptyTradeReplacement(portfolioModel) && hasNoCurrentAssets(doc)) {
             // Keep the broker identity out of current-portfolio discovery. Trade
             // Management remains the source of truth for closed trade history.
             doc.setPortfolioKind(PortfolioKind.DELETED);
+            doc.setClosedTradeImport(true);
+        } else if (!isEmptyTradeReplacement(portfolioModel)) {
+            doc.setClosedTradeImport(false);
         }
 
         // Update audit timestamp
@@ -465,7 +477,8 @@ public class PortfolioServiceImpl implements PortfolioService {
         }
 
         List<PortfolioDocument> brokerDocs = existingDocs == null ? List.of() : existingDocs.stream()
-                .filter(d -> d != null && PortfolioKind.isBroker(d.getPortfolioKind()))
+                .filter(d -> d != null && (PortfolioKind.isBroker(d.getPortfolioKind())
+                        || Boolean.TRUE.equals(d.getClosedTradeImport())))
                 .filter(d -> java.util.Objects.equals(blankToNull(d.getFamilyMemberId()), targetFamilyId))
                 .collect(Collectors.toList());
         if (brokerType == BrokerType.CAS_DEMAT) {

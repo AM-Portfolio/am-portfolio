@@ -461,7 +461,7 @@ public class NewUserPortfolioFallbackService {
             owned = Collections.emptyList();
         }
 
-        if (hasRealBrokerBook(owned)) {
+        if (hasRealBrokerBook(owned) || portfolioService.hasClosedTradeImport(userId)) {
             softHidePersonalDemos(userId, owned);
             demoL1Cache.put(userId, new DemoLifecycleEntry(null, System.currentTimeMillis() + LIST_L1_TTL_MS));
             return null;

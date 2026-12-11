@@ -26,6 +26,7 @@ import org.springframework.context.annotation.Lazy;
 import com.portfolio.redis.service.PortfolioHoldingsRedisService;
 import com.portfolio.redis.service.PortfolioImportProgressRedisService;
 import com.portfolio.service.accounts.AccountsHubService;
+import com.portfolio.service.NewUserPortfolioFallbackService;
 import com.portfolio.service.cas.CasImportService;
 import com.portfolio.service.family.FamilyMemberService;
 import com.portfolio.service.nps.NpsImportService;
@@ -33,6 +34,7 @@ import com.portfolio.service.intraday.IntradayCandleWarmService;
 import com.portfolio.service.portfolio.BrokerPortfolioDeleteService;
 import com.am.common.amcommondata.model.family.FamilyMember;
 import com.portfolio.service.portfolio.PortfolioHoldingsService;
+import com.portfolio.service.portfolio.PortfolioOverviewService;
 import com.portfolio.service.portfolio.PortfolioIntradayService;
 import com.portfolio.service.portfolio.PortfolioSummaryWarmService;
 import com.portfolio.service.resolver.PortfolioEquitySymbolNormalizer;
@@ -101,6 +103,10 @@ public class PortfolioUpdateConsumerService {
     private final ObjectMapper objectMapper;
     private final PortfolioMapperv1 portfolioMapper;
     private final PortfolioService portfolioService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private NewUserPortfolioFallbackService newUserPortfolioFallbackService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private PortfolioOverviewService portfolioOverviewService;
     private final PortfolioEventPublisher portfolioEventPublisher;
     private final BrokerPortfolioDeleteService brokerPortfolioDeleteService;
     @org.springframework.lang.Nullable
@@ -517,6 +523,18 @@ public class PortfolioUpdateConsumerService {
         }
         PortfolioModelV1 saved = portfolioService.updateTradePortfolio(portfolioModel);
         if (saved != null && saved.getOwner() != null) {
+            portfolioHoldingsService.evictPaintCacheForUser(saved.getOwner());
+            if (portfolioOverviewService != null) {
+                portfolioOverviewService.evictUserCaches(saved.getOwner());
+            }
+            if (newUserPortfolioFallbackService != null) {
+                newUserPortfolioFallbackService.evictListCache(saved.getOwner());
+                try {
+                    newUserPortfolioFallbackService.ensurePersonalDemoLifecycle(saved.getOwner());
+                } catch (Exception e) {
+                    log.warn("Demo lifecycle refresh after Trade sync failed: {}", e.getMessage());
+                }
+            }
             String portfolioId = saved.getId() != null ? saved.getId().toString() : null;
             if (portfolioHoldingsRedisService != null) {
                 portfolioHoldingsRedisService.evictPortfolioHoldings(saved.getOwner(), portfolioId);

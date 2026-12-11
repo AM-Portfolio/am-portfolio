@@ -9,6 +9,8 @@ import java.util.UUID;
 
 public interface PortfolioService {
     List<PortfolioModelV1> getPortfoliosByUserId(String userId);
+    /** Whether an owner has a closed-only imported trade book, excluded from live holdings. */
+    boolean hasClosedTradeImport(String userId);
     PortfolioModelV1 getPortfolioById(UUID id);
 
     /**
