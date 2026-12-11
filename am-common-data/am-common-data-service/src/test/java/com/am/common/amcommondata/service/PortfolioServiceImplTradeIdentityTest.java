@@ -116,6 +116,52 @@ class PortfolioServiceImplTradeIdentityTest {
         assertEquals("Mirae", captor.getValue().getName());
     }
 
+    @Test
+    void updateTradePortfolio_emptyClosedImportDoesNotCreateBrokerShell() {
+        UUID id = UUID.fromString("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb");
+        PortfolioModelV1 incoming = emptyTradeBook(id);
+        when(portfolioDocumentRepository.findById(id.toString())).thenReturn(Optional.empty());
+        when(portfolioDocumentRepository.findByOwnerAndBrokerType("user-1", BrokerType.ZERODHA))
+                .thenReturn(List.of());
+
+        var result = portfolioService.updateTradePortfolio(incoming);
+
+        org.junit.jupiter.api.Assertions.assertNull(result);
+        verify(portfolioDocumentRepository, never()).save(any());
+    }
+
+    @Test
+    void updateTradePortfolio_emptyClosedImportHidesExistingEmptyBrokerShell() {
+        UUID id = UUID.fromString("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb");
+        PortfolioDocument existing = brokerDoc(id.toString(), "Zerodha", BrokerType.ZERODHA, null, null);
+        when(portfolioDocumentRepository.findById(id.toString())).thenReturn(Optional.of(existing));
+        stubMapperRoundTrip();
+
+        portfolioService.updateTradePortfolio(emptyTradeBook(id));
+
+        ArgumentCaptor<PortfolioDocument> captor = ArgumentCaptor.forClass(PortfolioDocument.class);
+        verify(portfolioDocumentRepository).save(captor.capture());
+        assertEquals(PortfolioKind.DELETED, captor.getValue().getPortfolioKind());
+        assertEquals(0.0, captor.getValue().getTotalValue());
+    }
+
+    @Test
+    void updateTradePortfolio_openSnapshotReactivatesPreviouslyHiddenBrokerBook() {
+        UUID id = UUID.fromString("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb");
+        PortfolioDocument hidden = brokerDoc(id.toString(), "Zerodha", BrokerType.ZERODHA, null, null);
+        hidden.setPortfolioKind(PortfolioKind.DELETED);
+        when(portfolioDocumentRepository.findById(id.toString())).thenReturn(Optional.of(hidden));
+        stubMapperRoundTrip();
+
+        portfolioService.updateTradePortfolio(tradeBook(id, "Zerodha", BrokerType.ZERODHA, null, null));
+
+        ArgumentCaptor<PortfolioDocument> captor = ArgumentCaptor.forClass(PortfolioDocument.class);
+        verify(portfolioDocumentRepository).save(captor.capture());
+        assertEquals(PortfolioKind.BROKER, captor.getValue().getPortfolioKind());
+        assertEquals(com.am.common.amcommondata.model.enums.DocumentStatus.ACTIVE,
+                captor.getValue().getStatus());
+    }
+
     private void stubMapperRoundTrip() {
         when(portfolioMapper.toDocument(any(PortfolioModelV1.class))).thenAnswer(inv -> {
             PortfolioModelV1 model = inv.getArgument(0);
@@ -180,6 +226,18 @@ class PortfolioServiceImplTradeIdentityTest {
                 .currentPrice(120.0)
                 .currentValue(120.0)
                 .build())));
+        return model;
+    }
+
+    private static PortfolioModelV1 emptyTradeBook(UUID id) {
+        PortfolioModelV1 model = new PortfolioModelV1();
+        model.setId(id);
+        model.setName("Zerodha");
+        model.setOwner("user-1");
+        model.setBrokerType(BrokerType.ZERODHA);
+        model.setPortfolioKind(PortfolioKind.BROKER);
+        model.setLastTradeAction("REPLACE_ALL");
+        model.setEquityModels(new ArrayList<>());
         return model;
     }
 

@@ -293,6 +293,12 @@ public class PortfolioServiceImpl implements PortfolioService {
             doc = resolveExistingTradeIdentityDoc(portfolioModel);
         }
 
+        if (doc == null && isEmptyTradeReplacement(portfolioModel)) {
+            // A closed-only trade import is analysis history, not a current
+            // broker portfolio. Do not create an empty BROKER shell.
+            return null;
+        }
+
         PortfolioKind incomingKind = portfolioModel.getPortfolioKind();
         if (doc != null) {
             if (PortfolioKind.isBasket(doc.getPortfolioKind()) || PortfolioKind.isDemo(doc.getPortfolioKind())) {
@@ -305,6 +311,12 @@ public class PortfolioServiceImpl implements PortfolioService {
             }
             if (PortfolioKind.isPaper(incomingKind)) {
                 doc.setPortfolioKind(PortfolioKind.PAPER);
+            } else if (PortfolioKind.isDeleted(doc.getPortfolioKind())
+                    && !isEmptyTradeReplacement(portfolioModel)) {
+                // A later open-position snapshot can reactivate the same broker
+                // identity after an earlier closed-only snapshot hid its shell.
+                doc.setPortfolioKind(PortfolioKind.BROKER);
+                doc.setStatus(com.am.common.amcommondata.model.enums.DocumentStatus.ACTIVE);
             }
         } else {
             // Create new portfolio
@@ -314,6 +326,8 @@ public class PortfolioServiceImpl implements PortfolioService {
             }
             doc.setOwner(owner);
             doc.setBrokerType(brokerType);
+            doc.setFamilyMemberId(portfolioModel.getFamilyMemberId());
+            doc.setDematBoid(portfolioModel.getDematBoid());
             doc.setPortfolioKind(PortfolioKind.isPaper(incomingKind) ? PortfolioKind.PAPER : PortfolioKind.BROKER);
             doc.setName(portfolioModel.getName() != null && !portfolioModel.getName().equals(portfolioModel.getId() != null ? portfolioModel.getId().toString() : "") ? portfolioModel.getName() : (brokerType != null ? brokerType.getCode() : "Other"));
             doc.setStatus(com.am.common.amcommondata.model.enums.DocumentStatus.ACTIVE);
@@ -328,12 +342,42 @@ public class PortfolioServiceImpl implements PortfolioService {
         // Apply trade delta
         applyTradeEquityDelta(doc, portfolioModel);
 
+        if (isEmptyTradeReplacement(portfolioModel) && hasNoCurrentAssets(doc)) {
+            // Keep the broker identity out of current-portfolio discovery. Trade
+            // Management remains the source of truth for closed trade history.
+            doc.setPortfolioKind(PortfolioKind.DELETED);
+        }
+
         // Update audit timestamp
         if (doc.getAudit() != null) {
             doc.getAudit().setUpdatedAt(java.time.LocalDateTime.now());
         }
 
         return portfolioMapper.toModel(portfolioDocumentRepository.save(doc));
+    }
+
+    private static boolean isEmptyTradeReplacement(PortfolioModelV1 model) {
+        return model != null
+                && "REPLACE_ALL".equalsIgnoreCase(model.getLastTradeAction())
+                && isEmpty(model.getEquityModels())
+                && isEmpty(model.getMutualFunds())
+                && isEmpty(model.getBonds())
+                && isEmpty(model.getCommodities())
+                && isEmpty(model.getCash())
+                && isEmpty(model.getNpsModels());
+    }
+
+    private static boolean isEmpty(List<?> values) {
+        return values == null || values.isEmpty();
+    }
+
+    private static boolean hasNoCurrentAssets(PortfolioDocument doc) {
+        return isEmpty(doc.getEquities())
+                && isEmpty(doc.getMutualFunds())
+                && isEmpty(doc.getBonds())
+                && isEmpty(doc.getCommodities())
+                && isEmpty(doc.getCash())
+                && isEmpty(doc.getNpsModels());
     }
 
     /**
@@ -422,10 +466,6 @@ public class PortfolioServiceImpl implements PortfolioService {
 
         if ("REPLACE_ALL".equalsIgnoreCase(tradeAction)) {
             existingEquities = incomingEquities != null ? new java.util.ArrayList<>(incomingEquities) : new java.util.ArrayList<>();
-            existing.setMutualFunds(copyAssetList(incomingDoc.getMutualFunds()));
-            existing.setBonds(copyAssetList(incomingDoc.getBonds()));
-            existing.setCommodities(copyAssetList(incomingDoc.getCommodities()));
-            existing.setCash(copyAssetList(incomingDoc.getCash()));
             if (portfolioModel.getName() != null && !portfolioModel.getName().isBlank()) {
                 existing.setName(portfolioModel.getName());
             }

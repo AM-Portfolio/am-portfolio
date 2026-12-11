@@ -1,6 +1,7 @@
 package com.portfolio.service;
 
 import com.am.common.amcommondata.model.PortfolioModelV1;
+import com.am.common.amcommondata.model.asset.equity.EquityModel;
 import com.am.common.amcommondata.model.enums.BrokerType;
 import com.am.common.amcommondata.model.enums.PortfolioKind;
 import com.am.common.amcommondata.service.PortfolioService;
@@ -102,6 +103,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .owner(USER)
                 .portfolioKind(PortfolioKind.BROKER)
                 .brokerType(BrokerType.ZERODHA)
+                .equityModels(List.of(EquityModel.builder().quantity(1.0).build()))
                 .build();
 
         when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(List.of(demo, broker));
@@ -320,11 +322,18 @@ class NewUserPortfolioFallbackServiceTest {
         ))).isFalse();
 
         assertThat(NewUserPortfolioFallbackService.hasRealBrokerBook(List.of(
-                PortfolioModelV1.builder().portfolioKind(PortfolioKind.BROKER).brokerType(BrokerType.GROWW).build()
+                PortfolioModelV1.builder().portfolioKind(PortfolioKind.BROKER).brokerType(BrokerType.GROWW)
+                        .equityModels(List.of(EquityModel.builder().quantity(4.0).build())).build()
         ))).isTrue();
 
         assertThat(NewUserPortfolioFallbackService.hasRealBrokerBook(List.of(
-                PortfolioModelV1.builder().portfolioKind(null).brokerType(BrokerType.ZERODHA).build()
+                PortfolioModelV1.builder().portfolioKind(PortfolioKind.BROKER).brokerType(BrokerType.ZERODHA)
+                        .equityModels(List.of()).build()
+        ))).isFalse();
+
+        assertThat(NewUserPortfolioFallbackService.hasRealBrokerBook(List.of(
+                PortfolioModelV1.builder().portfolioKind(null).brokerType(BrokerType.ZERODHA)
+                        .equityModels(List.of(EquityModel.builder().quantity(1.0).build())).build()
         ))).isTrue();
 
         assertThat(NewUserPortfolioFallbackService.hasRealBrokerBook(List.of(
@@ -378,6 +387,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .portfolioKind(PortfolioKind.BROKER)
                 .brokerType(BrokerType.GROWW)
                 .assetCount(5)
+                .equityModels(List.of(EquityModel.builder().quantity(5.0).build()))
                 .build();
         PortfolioModelV1 mirae = PortfolioModelV1.builder()
                 .id(miraeId)
@@ -387,6 +397,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .brokerType(BrokerType.CAS_DEMAT)
                 .dematBoid("boid-mirae")
                 .assetCount(1)
+                .equityModels(List.of(EquityModel.builder().quantity(1.0).build()))
                 .build();
         PortfolioModelV1 fin = PortfolioModelV1.builder()
                 .id(finId)
@@ -396,6 +407,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .brokerType(BrokerType.CAS_DEMAT)
                 .dematBoid("boid-fin")
                 .assetCount(1)
+                .equityModels(List.of(EquityModel.builder().quantity(1.0).build()))
                 .build();
         PortfolioModelV1 cdsl = PortfolioModelV1.builder()
                 .id(cdslId)
@@ -447,6 +459,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .portfolioKind(PortfolioKind.BROKER)
                 .brokerType(BrokerType.GROWW)
                 .assetCount(3)
+                .equityModels(List.of(EquityModel.builder().quantity(3.0).build()))
                 .build();
         // Lifecycle sees Demo+CDSL+Groww; after soft-hide, list reload omits DELETED Demo.
         when(portfolioService.getPortfoliosByUserId(USER))

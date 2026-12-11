@@ -319,11 +319,27 @@ public class NewUserPortfolioFallbackService {
             if (p == null) {
                 continue;
             }
-            if (PortfolioKind.isRealBrokerBook(p.getPortfolioKind(), p.getBrokerType())) {
+            if (PortfolioKind.isRealBrokerBook(p.getPortfolioKind(), p.getBrokerType())
+                    && hasCurrentHoldings(p)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean hasCurrentHoldings(PortfolioModelV1 portfolio) {
+        return hasPositiveQuantity(portfolio.getEquityModels())
+                || hasPositiveQuantity(portfolio.getMutualFunds())
+                || hasPositiveQuantity(portfolio.getBonds())
+                || hasPositiveQuantity(portfolio.getCommodities())
+                || hasPositiveQuantity(portfolio.getCash())
+                || hasPositiveQuantity(portfolio.getNpsModels());
+    }
+
+    private static boolean hasPositiveQuantity(
+            List<? extends com.am.common.amcommondata.model.asset.AssetModel> assets) {
+        return assets != null && assets.stream().anyMatch(asset -> asset != null
+                && asset.getQuantity() != null && asset.getQuantity() > 0);
     }
 
     private void softHidePersonalDemos(String userId, List<PortfolioModelV1> owned) {
