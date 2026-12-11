@@ -175,7 +175,7 @@ class PortfolioServiceImplTradeIdentityTest {
                     .dematBoid(model.getDematBoid())
                     .equities(model.getEquityModels() != null
                             ? model.getEquityModels().stream()
-                                    .map(e -> EquityDocument.builder()
+                                    .<EquityDocument>map(e -> EquityDocument.builder()
                                             .symbol(e.getSymbol())
                                             .isin(e.getIsin())
                                             .quantity(e.getQuantity())

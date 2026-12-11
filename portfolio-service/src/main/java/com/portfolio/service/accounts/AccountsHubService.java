@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -29,21 +30,31 @@ import com.am.common.amcommondata.model.enums.PortfolioKind;
 import com.am.common.amcommondata.model.family.FamilyMember;
 import com.am.common.amcommondata.model.family.HoldingsPersona;
 import com.am.common.amcommondata.model.nps.NpsDocumentMeta;
+import com.am.common.amcommondata.repository.portfolio.PortfolioDocumentRepository;
 import com.am.common.amcommondata.service.PortfolioService;
 import com.portfolio.service.accounts.OverallXirrCalculator.Cashflow;
 import com.portfolio.service.cas.CasImportService;
 import com.portfolio.service.family.FamilyMemberService;
+import com.portfolio.service.nav.PortfolioBookNavResolver;
 import com.portfolio.service.nps.NpsImportService;
 
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class AccountsHubService {
 
     private static final long XIRR_CACHE_TTL_MS = 45_000L;
-    private static final ConcurrentHashMap<String, XirrCacheEntry> XIRR_CACHE =
-            new ConcurrentHashMap<>();
+    private static final long HUB_L1_TTL_MS = 45_000L;
+    private static final ConcurrentHashMap<String, XirrCacheEntry> XIRR_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> USER_INVALIDATED_AT_NS = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, HubCacheEntry> hubL1Cache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<AccountsHubModel>> hubInFlight = new ConcurrentHashMap<>();
+
+    private record HubCacheEntry(long expiresAtMs, long createdNs, AccountsHubModel model) {
+    }
 
     private static final Map<String, String> MAPPED_BROKER_ALIASES = Map.ofEntries(
             Map.entry("groww", "GROWW"),
@@ -61,29 +72,31 @@ public class AccountsHubService {
             Map.entry("mstock", "MSTOCK"));
 
     private static final Map<String, String[]> DP_NAME_TOKENS = Map.ofEntries(
-            Map.entry("GROWW", new String[] {"GROWW"}),
-            Map.entry("ANGEL_ONE", new String[] {"ANGEL ONE", "ANGELONE"}),
-            Map.entry("ZERODHA", new String[] {"ZERODHA"}),
-            Map.entry("KOTAK", new String[] {"KOTAK"}),
-            Map.entry("DHAN", new String[] {"RAISE", "DHAN"}),
-            Map.entry("UPSTOX", new String[] {"UPSTOX"}),
-            Map.entry("FYERS", new String[] {"FYERS"}),
-            Map.entry("HDFC", new String[] {"HDFC"}),
-            Map.entry("MSTOCK", new String[] {"MSTOCK", "M STOCK"}));
+            Map.entry("GROWW", new String[] { "GROWW" }),
+            Map.entry("ANGEL_ONE", new String[] { "ANGEL ONE", "ANGELONE" }),
+            Map.entry("ZERODHA", new String[] { "ZERODHA" }),
+            Map.entry("KOTAK", new String[] { "KOTAK" }),
+            Map.entry("DHAN", new String[] { "RAISE", "DHAN" }),
+            Map.entry("UPSTOX", new String[] { "UPSTOX" }),
+            Map.entry("FYERS", new String[] { "FYERS" }),
+            Map.entry("HDFC", new String[] { "HDFC" }),
+            Map.entry("MSTOCK", new String[] { "MSTOCK", "M STOCK" }));
 
-    private static final String DP_NOISE_WORDS =
-            "\\b(SECURITIES|BROKING|BANK|CAPITAL|INVEST|TECH|ASSET|SHAREKHAN|"
-                    + "SOLUTIONS|PRIVATE|LIMITED|LTD|TRADING)\\b";
+    private static final String DP_NOISE_WORDS = "\\b(SECURITIES|BROKING|BANK|CAPITAL|INVEST|TECH|ASSET|SHAREKHAN|"
+            + "SOLUTIONS|PRIVATE|LIMITED|LTD|TRADING)\\b";
 
     private final CasImportService casImportService;
     private final NpsImportService npsImportService;
     private final PortfolioService portfolioService;
     private final FamilyMemberService familyMemberService;
+    private final PortfolioBookNavResolver bookNavResolver;
+    private final PortfolioDocumentRepository portfolioDocumentRepository;
 
-    /** Drop cached XIRR after CAS/NPS/portfolio mutations. */
+    /** Drop cached XIRR and Hub payload after CAS/NPS/portfolio mutations. */
     public static void invalidateXirrCache(String userId) {
         if (userId != null && !userId.isBlank()) {
             XIRR_CACHE.remove(userId);
+            USER_INVALIDATED_AT_NS.put(userId, System.nanoTime());
         }
     }
 
@@ -91,7 +104,8 @@ public class AccountsHubService {
             long expiresAtMs,
             Double overallXirrPct,
             Double householdXirrPct,
-            Map<String, Double> memberXirrPct) {}
+            Map<String, Double> memberXirrPct) {
+    }
 
     /**
      * Canonical persona wealth (books + directory residual + NPS).
@@ -121,20 +135,85 @@ public class AccountsHubService {
     }
 
     public AccountsHubModel hubForUser(String userId) {
-        // All personas stamped with familyMemberId (null = primary).
-        List<DematAccountModel> demat = new ArrayList<>(
-                casImportService.accountsForOwnerAllPersonas(userId));
-        List<NpsDocumentMeta> npsAccounts = npsImportService.listMetasForOwner(userId);
+        if (userId != null && !userId.isBlank()) {
+            HubCacheEntry hit = hubL1Cache.get(userId);
+            long invalidatedAt = USER_INVALIDATED_AT_NS.getOrDefault(userId, 0L);
+            if (hit != null && hit.expiresAtMs() > System.currentTimeMillis() && hit.createdNs() >= invalidatedAt) {
+                return hit.model();
+            }
+            CompletableFuture<AccountsHubModel> created = new CompletableFuture<>();
+            CompletableFuture<AccountsHubModel> existing = hubInFlight.putIfAbsent(userId, created);
+            if (existing != null) {
+                try {
+                    return existing.join();
+                } catch (Exception ignored) {
+                    // fall through
+                }
+            }
+            try {
+                long builtNs = System.nanoTime();
+                AccountsHubModel computed = buildHubForUser(userId);
+                if (computed != null) {
+                    hubL1Cache.put(userId, new HubCacheEntry(System.currentTimeMillis() + HUB_L1_TTL_MS, builtNs, computed));
+                }
+                created.complete(computed);
+                return computed;
+            } catch (RuntimeException ex) {
+                created.completeExceptionally(ex);
+                throw ex;
+            } finally {
+                hubInFlight.remove(userId, created);
+            }
+        }
+        return buildHubForUser(userId);
+    }
+
+    private AccountsHubModel buildHubForUser(String userId) {
+        // Load independent user metadata concurrently instead of 7-step sequential
+        // Mongo waterfall.
+        CompletableFuture<List<FamilyMember>> membersFut = CompletableFuture.supplyAsync(
+                () -> familyMemberService.listForOwner(userId));
+        CompletableFuture<List<DematAccountModel>> dematFut = CompletableFuture.supplyAsync(
+                () -> casImportService.accountsForOwnerAllPersonas(userId));
+        CompletableFuture<List<NpsDocumentMeta>> npsFut = CompletableFuture.supplyAsync(
+                () -> npsImportService.listMetasForOwner(userId));
+        CompletableFuture<Optional<CasDocumentMeta>> casFut = CompletableFuture.supplyAsync(
+                () -> casImportService.latestMeta(userId));
+        CompletableFuture<List<PortfolioModelV1>> portfoliosFut = CompletableFuture.supplyAsync(
+                () -> portfolioService.getPortfoliosByUserId(userId));
+        CompletableFuture.allOf(membersFut, dematFut, npsFut, casFut, portfoliosFut).join();
+
+        List<FamilyMember> members = membersFut.join();
+        java.util.Set<String> activeFamilyIds = members == null
+                ? java.util.Set.of()
+                : members.stream()
+                        .filter(m -> m != null && m.getId() != null && !m.getId().isBlank())
+                        .map(FamilyMember::getId)
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+
+        List<DematAccountModel> dematRaw = dematFut.join();
+        List<DematAccountModel> demat = new ArrayList<>(dematRaw != null ? dematRaw : List.of());
+        demat.removeIf(a -> a != null && isOrphanFamilyTag(a.getFamilyMemberId(), activeFamilyIds));
+
+        List<NpsDocumentMeta> rawNps = npsFut.join();
+        final List<NpsDocumentMeta> npsAccounts = rawNps == null
+                ? List.of()
+                : rawNps.stream()
+                        .filter(m -> m == null || !isOrphanFamilyTag(m.getFamilyMemberId(), activeFamilyIds))
+                        .toList();
         NpsDocumentMeta nps = npsAccounts.stream()
                 .filter(m -> m != null && (m.getFamilyMemberId() == null || m.getFamilyMemberId().isBlank()))
                 .findFirst()
-                .orElse(npsImportService.latestMeta(userId).orElse(null));
-        CasDocumentMeta cas = casImportService.latestMeta(userId).orElse(null);
+                .orElse(npsAccounts.isEmpty() ? null : npsAccounts.get(0));
+        CasDocumentMeta cas = casFut.join().orElse(null);
 
-        List<PortfolioModelV1> portfolios = portfolioService.getPortfoliosByUserId(userId);
+        List<PortfolioModelV1> portfolios = portfoliosFut.join();
         if (portfolios == null) {
             portfolios = List.of();
         }
+
+        // Batch resolve all portfolio sticky NAVs in one Redis multiGet call.
+        Map<String, Double> resolvedNavs = bookNavResolver.resolveAll(portfolios);
 
         List<AccountsPortfolioRow> rows = new ArrayList<>();
         List<PortfolioModelV1> xirrBooks = new ArrayList<>();
@@ -142,8 +221,12 @@ public class AccountsHubService {
             if (p == null || isCdslAggregator(p)) {
                 continue;
             }
-            rows.add(toPortfolioRow(p));
-            // Include NPS books: scheme lines carry cost/NAV for persona XIRR.
+            if (isOrphanFamilyTag(p.getFamilyMemberId(), activeFamilyIds)) {
+                final PortfolioModelV1 toHeal = p;
+                CompletableFuture.runAsync(() -> healOrphanFamilyStamp(toHeal));
+            }
+            Double preResolved = p.getId() != null ? resolvedNavs.get(p.getId().toString()) : null;
+            rows.add(toPortfolioRow(p, preResolved));
             if (!isPaperPortfolio(p) && !Boolean.TRUE.equals(p.getIsDummy())) {
                 xirrBooks.add(p);
             }
@@ -173,14 +256,14 @@ public class AccountsHubService {
                 .filter(r -> r.getFamilyMemberId() == null || r.getFamilyMemberId().isBlank())
                 .filter(r -> !isPaperLike(r))
                 .filter(r -> !isNpsRow(r))
-                .filter(r -> r.getCurrent() != null && r.getCurrent() > 0)
+                .filter(r -> (r.getCurrent() != null && r.getCurrent() > 0)
+                        || (r.getAssetCount() != null && r.getAssetCount() > 0))
                 .count();
 
         List<PortfolioModelV1> primaryXirrBooks = xirrBooks.stream()
                 .filter(p -> p.getFamilyMemberId() == null || p.getFamilyMemberId().isBlank())
                 .toList();
 
-        List<FamilyMember> members = familyMemberService.listForOwner(userId);
         XirrBundle xirr = resolveXirrBundle(userId, xirrBooks, primaryXirrBooks, members, casAsOf);
 
         List<FamilyMemberSummary> familySummaries = members.stream()
@@ -231,7 +314,8 @@ public class AccountsHubService {
     private record XirrBundle(
             Double overallXirrPct,
             Double householdXirrPct,
-            Map<String, Double> memberXirrPct) {}
+            Map<String, Double> memberXirrPct) {
+    }
 
     private XirrBundle resolveXirrBundle(
             String userId,
@@ -290,7 +374,8 @@ public class AccountsHubService {
     }
 
     /**
-     * @param primaryOnly true = null familyMemberId only; false = any stamped family id
+     * @param primaryOnly true = null familyMemberId only; false = any stamped
+     *                    family id
      */
     static double sumPersonaValue(
             List<DematAccountModel> demat,
@@ -315,6 +400,16 @@ public class AccountsHubService {
     private static boolean personaMatches(String familyMemberId, boolean primaryOnly) {
         boolean isPrimary = familyMemberId == null || familyMemberId.isBlank();
         return primaryOnly ? isPrimary : !isPrimary;
+    }
+
+    /**
+     * Stamped family id with no live soft-family card (deleted member leftover).
+     */
+    static boolean isOrphanFamilyTag(String familyMemberId, java.util.Set<String> activeFamilyIds) {
+        if (familyMemberId == null || familyMemberId.isBlank()) {
+            return false;
+        }
+        return activeFamilyIds == null || !activeFamilyIds.contains(familyMemberId);
     }
 
     private static Double round2(double v) {
@@ -384,8 +479,10 @@ public class AccountsHubService {
     }
 
     /**
-     * Positive books for the persona, lifting each book to max(book, matching CAS directory
-     * line), plus directory residual for valued demats/MF that have no matching book.
+     * Positive books for the persona, lifting each book to max(book, matching CAS
+     * directory
+     * line), plus directory residual for valued demats/MF that have no matching
+     * book.
      */
     static double booksPlusDirectoryResidual(
             List<DematAccountModel> demat,
@@ -441,7 +538,10 @@ public class AccountsHubService {
         return sum;
     }
 
-    /** Match a CAS directory row to a portfolio book (first-class broker or CAS_DEMAT BOID/MF). */
+    /**
+     * Match a CAS directory row to a portfolio book (first-class broker or
+     * CAS_DEMAT BOID/MF).
+     */
     static boolean directoryMatchesBook(DematAccountModel a, AccountsPortfolioRow r) {
         if (a == null || r == null) {
             return false;
@@ -528,7 +628,8 @@ public class AccountsHubService {
         List<Cashflow> flows = new ArrayList<>();
         double terminal = 0.0;
         LocalDate today = LocalDate.now();
-        // Unknown buy dates: assume ~1y hold so Newton XIRR stays within calculator bounds.
+        // Unknown buy dates: assume ~1y hold so Newton XIRR stays within calculator
+        // bounds.
         LocalDate fallbackBuy = today.minusDays(365);
         for (PortfolioModelV1 p : books) {
             if (p == null) {
@@ -645,7 +746,8 @@ public class AccountsHubService {
         if (p == null) {
             return false;
         }
-        // Soft-family CDSL books hold MF folios + unmapped DPs for that persona — count them.
+        // Soft-family CDSL books hold MF folios + unmapped DPs for that persona — count
+        // them.
         boolean familyTagged = p.getFamilyMemberId() != null && !p.getFamilyMemberId().isBlank();
         if (p.getBrokerType() == BrokerType.CDSL) {
             return !familyTagged;
@@ -714,10 +816,32 @@ public class AccountsHubService {
                 .build();
     }
 
-    private static AccountsPortfolioRow toPortfolioRow(PortfolioModelV1 p) {
-        double stored = p.getTotalValue() != null ? p.getTotalValue() : 0.0;
-        double lines = sumCurrent(p);
-        double current = stored > 0 ? stored : lines;
+    private void healOrphanFamilyStamp(PortfolioModelV1 p) {
+        if (p == null) {
+            return;
+        }
+        String orphanId = p.getFamilyMemberId();
+        p.setFamilyMemberId(null);
+        p.setFamilyMemberName(null);
+        if (p.getId() == null) {
+            return;
+        }
+        try {
+            portfolioDocumentRepository.findById(p.getId().toString()).ifPresent(doc -> {
+                doc.setFamilyMemberId(null);
+                doc.setFamilyMemberName(null);
+                portfolioDocumentRepository.save(doc);
+                log.info("Healed orphan familyMemberId={} on portfolioId={} owner={}",
+                        orphanId, p.getId(), p.getOwner());
+            });
+        } catch (Exception e) {
+            log.warn("Failed to persist orphan family heal portfolioId={}: {}",
+                    p.getId(), e.getMessage());
+        }
+    }
+
+    private AccountsPortfolioRow toPortfolioRow(PortfolioModelV1 p, Double preResolvedNav) {
+        double current = preResolvedNav != null ? preResolvedNav : bookNavResolver.resolve(p);
         Double invested = p.getInvestmentAmount();
         if (invested == null) {
             invested = sumInvested(p);
@@ -725,11 +849,11 @@ public class AccountsHubService {
         double inv = invested != null ? invested : 0.0;
         Double returnAbs = null;
         Double returnPct = null;
-        if (invested != null) {
+        if (invested != null && invested > 0) {
             returnAbs = current - inv;
-            if (inv > 0) {
-                returnPct = (returnAbs / inv) * 100.0;
-            }
+            returnPct = (returnAbs / inv) * 100.0;
+        } else {
+            invested = null;
         }
         BrokerType broker = p.getBrokerType();
         String display = displayName(p);

@@ -23,7 +23,6 @@ import com.portfolio.model.analytics.request.FeatureToggles;
 import com.portfolio.model.analytics.response.AdvancedAnalyticsResponse;
 import com.portfolio.model.TimeInterval;
 import com.portfolio.model.portfolio.v1.PortfolioSummaryV1;
-import com.portfolio.redis.service.PortfolioIntelligenceRedisService;
 import com.portfolio.service.PortfolioDashboardService;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -40,7 +39,8 @@ import org.springframework.web.bind.annotation.*;
 
 /**
  * REST controller for portfolio analytics.
- * Literal {@code /all/**} routes are registered before {@code /{portfolioId}/**}.
+ * Literal {@code /all/**} routes are registered before
+ * {@code /{portfolioId}/**}.
  */
 @RestController
 @RequestMapping("/v1/analytics/portfolio")
@@ -54,7 +54,6 @@ public class PortfolioAnalyticsController {
     private final PortfolioOwnerAssert portfolioOwnerAssert;
     private final PortfolioIntelligenceService portfolioIntelligenceService;
     private final AggregatePortfolioLoader aggregatePortfolioLoader;
-    private final PortfolioIntelligenceRedisService portfolioIntelligenceRedisService;
     private final HeatmapLookthroughService heatmapLookthroughService;
 
     // ── All-Portfolios aggregate (literal paths; before /{portfolioId}/**) ──
@@ -65,8 +64,18 @@ public class PortfolioAnalyticsController {
             @RequestBody(required = false) AdvancedAnalyticsRequest request,
             @RequestParam(required = false) String persona) {
         String userId = UserContext.getUserIdOrThrow();
-        PortfolioModelV1 merged = aggregatePortfolioLoader.loadMerged(userId, persona);
         request = normalizeAdvancedRequest(request, AggregatePortfolioKeys.RESPONSE_PORTFOLIO_ID);
+        request.setCacheOwnerUserId(userId);
+        request.setCachePersona(persona);
+        var cachedAdv = portfolioAnalyticsFacade.getCachedAdvancedAnalytics(request);
+        if (cachedAdv.isPresent()) {
+            AdvancedAnalyticsResponse hit = cachedAdv.get();
+            hit.setPortfolioId(AggregatePortfolioKeys.RESPONSE_PORTFOLIO_ID);
+            return ResponseEntity.ok(hit);
+        }
+        PortfolioModelV1 merged = (persona == null || persona.isBlank())
+                ? aggregatePortfolioLoader.loadMerged(userId)
+                : aggregatePortfolioLoader.loadMerged(userId, persona);
         request.setPrefetchedPortfolio(merged);
         log.info("REST request for advanced analytics on ALL portfolios user={}", userId);
 
@@ -110,32 +119,34 @@ public class PortfolioAnalyticsController {
     @Operation(summary = "All-portfolios intelligence", operationId = "getAllPortfoliosIntelligence")
     @PostMapping("/all/intelligence")
     public ResponseEntity<PortfolioIntelligenceResponse> getAllIntelligence(
-            @RequestParam(required = false) String persona) {
+            @RequestParam(required = false) String persona,
+            @RequestParam(required = false) Double nav) {
         String userId = UserContext.getUserIdOrThrow();
-        String cacheKey = AggregatePortfolioKeys.cacheKey(userId)
-                + (persona == null || persona.isBlank() ? "" : ":" + persona.trim());
-        // Skip Mongo merge when Overview intel is already warm in Redis.
-        var cached = portfolioIntelligenceRedisService.get(cacheKey);
-        if (cached.isPresent()) {
-            log.info("REST request for intelligence on ALL portfolios user={} cache=hit", userId);
-            return ResponseEntity.ok(
-                    portfolioIntelligenceService.withAggregatePortfolioWeights(userId, persona, cached.get()));
-        }
-        PortfolioModelV1 merged = aggregatePortfolioLoader.loadMerged(userId, persona);
-        log.info("REST request for intelligence on ALL portfolios user={} cache=miss", userId);
-        return ResponseEntity.ok(
-                portfolioIntelligenceService.withAggregatePortfolioWeights(
-                        userId, persona, portfolioIntelligenceService.intelligence(cacheKey, merged)));
+        return ResponseEntity.ok(portfolioIntelligenceService.resolveAllIntelligence(
+                userId,
+                persona,
+                nav,
+                () -> portfolioDashboardService.overviewPortfolio(userId, TimeInterval.ONE_DAY, persona)));
     }
 
     @Operation(summary = "All-portfolios stress", operationId = "runAllPortfoliosStress")
     @PostMapping("/all/stress")
     public ResponseEntity<StressResponse> runAllStress(
-            @RequestBody(required = false) StressRequest request) {
+            @RequestBody(required = false) StressRequest request,
+            @RequestParam(required = false) String persona) {
         String userId = UserContext.getUserIdOrThrow();
-        String cacheKey = AggregatePortfolioKeys.cacheKey(userId);
-        PortfolioModelV1 merged = aggregatePortfolioLoader.loadMerged(userId);
-        log.info("REST request for stress on ALL portfolios user={}", userId);
+        String cacheKey = AggregatePortfolioKeys.cacheKey(userId)
+                + (persona == null || persona.isBlank() ? "" : ":" + persona.trim());
+        var cachedStress = portfolioIntelligenceService.getCachedStress(cacheKey, request);
+        if (cachedStress.isPresent()) {
+            StressResponse hit = cachedStress.get();
+            hit.setPortfolioId(AggregatePortfolioKeys.RESPONSE_PORTFOLIO_ID);
+            return ResponseEntity.ok(hit);
+        }
+        PortfolioModelV1 merged = (persona == null || persona.isBlank())
+                ? aggregatePortfolioLoader.loadMerged(userId)
+                : aggregatePortfolioLoader.loadMerged(userId, persona);
+        log.info("REST request for stress on ALL portfolios user={} persona={}", userId, persona);
         return ResponseEntity.ok(portfolioIntelligenceService.stress(cacheKey, request, merged));
     }
 
@@ -151,10 +162,7 @@ public class PortfolioAnalyticsController {
 
     // ── Single portfolio ──
 
-    @Operation(
-            summary = "Heatmap scheme lookthrough",
-            description = "Fund → sector → stock constituents for one ETF/MF tile. Requires portfolio ownership.",
-            operationId = "getHeatmapLookthrough")
+    @Operation(summary = "Heatmap scheme lookthrough", description = "Fund → sector → stock constituents for one ETF/MF tile. Requires portfolio ownership.", operationId = "getHeatmapLookthrough")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Lookthrough resolved", content = @Content(mediaType = "application/json", schema = @Schema(implementation = HeatmapLookthroughResponse.class))),
             @ApiResponse(responseCode = "400", description = "Invalid portfolioId or schemeIsin"),
@@ -195,6 +203,7 @@ public class PortfolioAnalyticsController {
 
         portfolioOwnerAssert.requireOwner(portfolioId);
         request = normalizeAdvancedRequest(request, portfolioId);
+        request.setCacheOwnerUserId(UserContext.getUserIdOrThrow());
 
         log.info("REST request for advanced analytics on portfolio: {} with timeframe: {} to {}",
                 portfolioId, request.getTimeFrame());
@@ -208,8 +217,7 @@ public class PortfolioAnalyticsController {
                 if (request.getTimeFrame() != null) {
                     interval = TimeInterval.fromCode(request.getTimeFrame().name());
                 }
-                PortfolioSummaryV1 summary =
-                        portfolioDashboardService.overviewPortfolio(userId, portfolioId, interval);
+                PortfolioSummaryV1 summary = portfolioDashboardService.overviewPortfolio(userId, portfolioId, interval);
                 if (summary != null) {
                     summary.setMarketCapHoldings(null);
                     summary.setSectorialHoldings(null);
@@ -235,22 +243,23 @@ public class PortfolioAnalyticsController {
     })
     @PostMapping("/{portfolioId}/intelligence")
     public ResponseEntity<PortfolioIntelligenceResponse> getIntelligence(
-            @PathVariable String portfolioId) {
+            @PathVariable String portfolioId,
+            @RequestParam(required = false) Double nav) {
         if (isReservedAll(portfolioId) || invalidPortfolioId(portfolioId)) {
             return ResponseEntity.badRequest().build();
         }
         var portfolio = portfolioOwnerAssert.requireOwner(portfolioId);
         log.info("REST request for intelligence on portfolio: {}", portfolioId);
-        PortfolioIntelligenceResponse intel =
-                portfolioIntelligenceService.intelligence(portfolioId, portfolio);
-        return ResponseEntity.ok(
-                portfolioIntelligenceService.withSingleBookPortfolioWeights(portfolio, portfolioId, intel));
+        String userId = UserContext.getUserIdOrThrow();
+        return ResponseEntity.ok(portfolioIntelligenceService.resolvePortfolioIntelligence(
+                portfolio,
+                portfolioId,
+                userId,
+                nav,
+                () -> portfolioDashboardService.overviewPortfolio(userId, portfolioId, TimeInterval.ONE_DAY)));
     }
 
-    @Operation(
-            summary = "Intelligence typeahead suggest",
-            description = "Context-aware suggestions: STRESS_SECTOR | WHAT_IF_SYMBOL | WHAT_IF_SECTOR | CLASS_ADD_NAME",
-            operationId = "suggestPortfolioIntelligence")
+    @Operation(summary = "Intelligence typeahead suggest", description = "Context-aware suggestions: STRESS_SECTOR | WHAT_IF_SYMBOL | WHAT_IF_SECTOR | CLASS_ADD_NAME", operationId = "suggestPortfolioIntelligence")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Suggestions", content = @Content(mediaType = "application/json", schema = @Schema(implementation = IntelligenceSuggestResponse.class))),
             @ApiResponse(responseCode = "401", description = "Unauthenticated"),

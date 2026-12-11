@@ -67,4 +67,11 @@ public class PortfolioUpdateEvent {
     private String holderPan;
     private String familyMemberId;
     private String familyMemberName;
+
+    /** Correlates the document upload and all of its fan-out events. */
+    private String importId;
+    /** Number of portfolio books expected from this document import. */
+    private Integer importExpectedPortfolioCount;
+    /** Whether this import also requires its CAS metadata event before ready. */
+    private Boolean importRequiresCasDocument;
 }

@@ -25,7 +25,7 @@ public class PortfolioIntelligenceHistoryRedisService {
     @Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 
-    @Value("${spring.data.redis.portfolio-intel-hist.key-prefix:portfolio:intel-hist:v1:}")
+    @Value("${spring.data.redis.portfolio-intel-hist.key-prefix:${REDIS_KEY_PREFIX:portfolio:}intel-hist:v1:}")
     private String keyPrefix;
 
     @Value("${spring.data.redis.portfolio-intel-hist.ttl:300}")
@@ -89,6 +89,27 @@ public class PortfolioIntelligenceHistoryRedisService {
             log.debug("Intel hist L2 put key={} ttl={}s", key, ttlSeconds);
         } catch (Exception e) {
             log.warn("Intel hist L2 put failed key={} — fail-open: {}", key, e.getMessage());
+        }
+    }
+
+    /**
+     * Evict L1 + L2 history for a portfolio id (or aggregate key).
+     * Phase 2.8 - Sprint 1 delete path.
+     */
+    public void evict(String portfolioId) {
+        if (portfolioId == null || portfolioId.isBlank()) {
+            return;
+        }
+        l1.remove(portfolioId);
+        if (!isRedisUsable()) {
+            return;
+        }
+        String key = buildKey(portfolioId);
+        try {
+            template.delete(key);
+            log.debug("Intel hist L2 evict key={}", key);
+        } catch (Exception e) {
+            log.warn("Intel hist L2 evict failed key={} — fail-open: {}", key, e.getMessage());
         }
     }
 

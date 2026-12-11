@@ -5,8 +5,11 @@ import com.am.common.amcommondata.document.portfolio.PortfolioSnapshotEntry;
 import com.am.common.amcommondata.model.PortfolioSnapshotEntryModel;
 import com.am.common.amcommondata.model.PortfolioSnapshotModel;
 import com.am.common.amcommondata.repository.portfolio.PortfolioSnapshotRepository;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
@@ -19,10 +22,45 @@ import java.util.stream.Collectors;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class PortfolioSnapshotService {
 
     private final PortfolioSnapshotRepository portfolioSnapshotRepository;
+    @Nullable
+    private final CacheManager cacheManager;
+
+    public PortfolioSnapshotService(
+            PortfolioSnapshotRepository portfolioSnapshotRepository,
+            @Autowired(required = false) @Nullable CacheManager cacheManager) {
+        this.portfolioSnapshotRepository = portfolioSnapshotRepository;
+        this.cacheManager = cacheManager;
+    }
+
+    private void evictHistoryCacheForUser(String userId) {
+        if (cacheManager == null || userId == null || userId.isBlank()) {
+            return;
+        }
+        Cache cache = cacheManager.getCache("portfolioHistory");
+        if (cache == null) {
+            return;
+        }
+        Object nativeCache = cache.getNativeCache();
+        String prefix = userId + "_";
+        if (nativeCache instanceof java.util.Map<?, ?> m) {
+            m.keySet().removeIf(k -> k != null && k.toString().startsWith(prefix));
+            return;
+        }
+        try {
+            java.lang.reflect.Method asMap = nativeCache.getClass().getMethod("asMap");
+            Object mapObj = asMap.invoke(nativeCache);
+            if (mapObj instanceof java.util.Map<?, ?> m) {
+                m.keySet().removeIf(k -> k != null && k.toString().startsWith(prefix));
+                return;
+            }
+        } catch (Exception ignored) {
+            // Fall through to full cache clear for unknown cache providers.
+        }
+        cache.clear();
+    }
 
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
 
@@ -35,27 +73,29 @@ public class PortfolioSnapshotService {
     private int oneDayLookbackDays;
 
     private static final java.util.Map<String, java.time.Period> TIMEFRAME_PERIODS = java.util.Map.of(
-        "1D",  java.time.Period.ofDays(1),
-        "1W",  java.time.Period.ofDays(7),
-        "1M",  java.time.Period.ofDays(30),
-        "3M",  java.time.Period.ofDays(90),
-        "6M",  java.time.Period.ofDays(180),
-        "1Y",  java.time.Period.ofDays(365),
-        "3Y",  java.time.Period.ofDays(365 * 3),
-        "5Y",  java.time.Period.ofDays(365 * 5)
-    );
+            "1D", java.time.Period.ofDays(1),
+            "1W", java.time.Period.ofDays(7),
+            "1M", java.time.Period.ofDays(30),
+            "3M", java.time.Period.ofDays(90),
+            "6M", java.time.Period.ofDays(180),
+            "1Y", java.time.Period.ofDays(365),
+            "3Y", java.time.Period.ofDays(365 * 3),
+            "5Y", java.time.Period.ofDays(365 * 5));
 
-    @org.springframework.cache.annotation.CacheEvict(value = "portfolioHistory", allEntries = true)
-    public void saveUserSnapshot(String userId, Double totalUserWealth, Double totalUserInvestment, Double totalUserGainLoss, Double totalUserGainLossPercentage, List<PortfolioSnapshotEntry> entries) {
-        saveUserSnapshot(userId, totalUserWealth, totalUserInvestment, totalUserGainLoss, totalUserGainLossPercentage, entries, LocalDate.now());
+    public void saveUserSnapshot(String userId, Double totalUserWealth, Double totalUserInvestment,
+            Double totalUserGainLoss, Double totalUserGainLossPercentage, List<PortfolioSnapshotEntry> entries) {
+        saveUserSnapshot(userId, totalUserWealth, totalUserInvestment, totalUserGainLoss, totalUserGainLossPercentage,
+                entries, LocalDate.now());
     }
 
-    @org.springframework.cache.annotation.CacheEvict(value = "portfolioHistory", allEntries = true)
-    public void saveUserSnapshot(String userId, Double totalUserWealth, Double totalUserInvestment, Double totalUserGainLoss, Double totalUserGainLossPercentage, List<PortfolioSnapshotEntry> entries, LocalDate snapshotDate) {
-        Optional<PortfolioSnapshotDocument> existing = portfolioSnapshotRepository.findByUserIdAndSnapshotDate(userId, snapshotDate);
+    public void saveUserSnapshot(String userId, Double totalUserWealth, Double totalUserInvestment,
+            Double totalUserGainLoss, Double totalUserGainLossPercentage, List<PortfolioSnapshotEntry> entries,
+            LocalDate snapshotDate) {
+        Optional<PortfolioSnapshotDocument> existing = portfolioSnapshotRepository.findByUserIdAndSnapshotDate(userId,
+                snapshotDate);
         PortfolioSnapshotDocument snapshot;
         Double[] sessionDay = sumSessionDayGain(entries);
-        
+
         if (existing.isPresent()) {
             // Update existing snapshot for the given date (Upsert)
             snapshot = existing.get();
@@ -87,7 +127,9 @@ public class PortfolioSnapshotService {
         }
 
         portfolioSnapshotRepository.save(snapshot);
-        log.info("Successfully upserted User-Centric snapshot for user {} on date {} totalWealth={}", userId, snapshotDate, totalUserWealth);
+        evictHistoryCacheForUser(userId);
+        log.info("Successfully upserted User-Centric snapshot for user {} on date {} totalWealth={}", userId,
+                snapshotDate, totalUserWealth);
     }
 
     /**
@@ -97,7 +139,6 @@ public class PortfolioSnapshotService {
      *
      * @return number of snapshot days updated
      */
-    @org.springframework.cache.annotation.CacheEvict(value = "portfolioHistory", allEntries = true)
     public int rebindOrphanedBrokerSnapshots(
             String userId,
             String livePortfolioId,
@@ -110,8 +151,7 @@ public class PortfolioSnapshotService {
         }
         String wantBroker = brokerTypeName.trim().toUpperCase();
         String wantLabel = displayName != null ? displayName.trim() : null;
-        List<PortfolioSnapshotDocument> snaps =
-                portfolioSnapshotRepository.findByUserIdOrderBySnapshotDateAsc(userId);
+        List<PortfolioSnapshotDocument> snaps = portfolioSnapshotRepository.findByUserIdOrderBySnapshotDateAsc(userId);
         if (snaps == null || snaps.isEmpty()) {
             return 0;
         }
@@ -131,8 +171,8 @@ public class PortfolioSnapshotService {
                 }
                 if (wantLabel != null && !wantLabel.isBlank()
                         && (e.getPortfolioName() == null
-                        || looksLikeOpaqueName(e.getPortfolioName())
-                        || !wantLabel.equalsIgnoreCase(e.getPortfolioName()))) {
+                                || looksLikeOpaqueName(e.getPortfolioName())
+                                || !wantLabel.equalsIgnoreCase(e.getPortfolioName()))) {
                     e.setPortfolioName(wantLabel);
                     changed = true;
                 }
@@ -147,6 +187,7 @@ public class PortfolioSnapshotService {
             }
         }
         if (days > 0) {
+            evictHistoryCacheForUser(userId);
             log.info("[History] Rebound {} snapshot day(s) userId={} broker={} -> portfolioId={}",
                     days, userId, wantBroker, livePortfolioId);
         }
@@ -202,8 +243,9 @@ public class PortfolioSnapshotService {
 
     public Optional<PortfolioSnapshotModel> getLatestFreshSnapshot(String userId, int freshnessMinutes) {
         LocalDate today = LocalDate.now();
-        Optional<PortfolioSnapshotDocument> existing = portfolioSnapshotRepository.findByUserIdAndSnapshotDate(userId, today);
-        
+        Optional<PortfolioSnapshotDocument> existing = portfolioSnapshotRepository.findByUserIdAndSnapshotDate(userId,
+                today);
+
         if (existing.isPresent()) {
             PortfolioSnapshotDocument doc = existing.get();
             LocalDateTime cutoff = LocalDateTime.now().minusMinutes(freshnessMinutes);
@@ -216,22 +258,22 @@ public class PortfolioSnapshotService {
         return Optional.empty();
     }
 
-    @org.springframework.cache.annotation.CacheEvict(value = "portfolioHistory", allEntries = true)
     public void deleteSnapshot(String userId, LocalDate snapshotDate) {
         log.info("Deleting snapshot for user {} on date {}", userId, snapshotDate);
-        Optional<PortfolioSnapshotDocument> existing = portfolioSnapshotRepository.findByUserIdAndSnapshotDate(userId, snapshotDate);
+        Optional<PortfolioSnapshotDocument> existing = portfolioSnapshotRepository.findByUserIdAndSnapshotDate(userId,
+                snapshotDate);
         existing.ifPresent(portfolioSnapshotRepository::delete);
+        evictHistoryCacheForUser(userId);
     }
 
     /**
-     * Use {@code #p0/#p1/#p2} — named SpEL params need {@code -parameters}, which this module
-     * does not enable. Named keys collapsed every book onto {@code all} and cached empty
+     * Use {@code #p0/#p1/#p2} — named SpEL params need {@code -parameters}, which
+     * this module
+     * does not enable. Named keys collapsed every book onto {@code all} and cached
+     * empty
      * results across catch-up.
      */
-    @org.springframework.cache.annotation.Cacheable(
-            value = "portfolioHistory",
-            key = "#p0 + '_' + (#p1 != null ? #p1 : 'all') + '_' + #p2 + '_v4'",
-            unless = "#result == null || #result.isEmpty()")
+    @org.springframework.cache.annotation.Cacheable(value = "portfolioHistory", key = "#p0 + '_' + (#p1 != null ? #p1 : 'all') + '_' + #p2 + '_v4'", unless = "#result == null || #result.isEmpty()")
     public List<PortfolioSnapshotModel> getHistory(String userId, String portfolioId, String timeFrame) {
         String frame = timeFrame != null ? timeFrame.toUpperCase() : "1M";
         LocalDate today = LocalDate.now(IST);
@@ -244,10 +286,11 @@ public class PortfolioSnapshotService {
             // Year to Date → January 1st of current year
             LocalDate fromDate = LocalDate.of(today.getYear(), 1, 1);
             documents = portfolioSnapshotRepository
-                .findByUserIdAndSnapshotDateBetweenOrderBySnapshotDateAsc(userId, fromDate, today.plusDays(1));
+                    .findByUserIdAndSnapshotDateBetweenOrderBySnapshotDateAsc(userId, fromDate, today.plusDays(1));
         } else {
             // Fixed-day windows aligned with modern-ui TimeFrame.dateRange (1M=30d, …).
-            // 1D uses configurable lookback so weekends/holidays still yield a prior session.
+            // 1D uses configurable lookback so weekends/holidays still yield a prior
+            // session.
             java.time.Period period;
             if ("1D".equals(frame)) {
                 int days = oneDayLookbackDays > 0 ? oneDayLookbackDays : 10;
@@ -257,7 +300,7 @@ public class PortfolioSnapshotService {
             }
             LocalDate fromDate = today.minus(period);
             documents = portfolioSnapshotRepository
-                .findByUserIdAndSnapshotDateBetweenOrderBySnapshotDateAsc(userId, fromDate, today.plusDays(1));
+                    .findByUserIdAndSnapshotDateBetweenOrderBySnapshotDateAsc(userId, fromDate, today.plusDays(1));
         }
 
         if (documents == null || documents.isEmpty()) {
@@ -281,13 +324,14 @@ public class PortfolioSnapshotService {
         if (doc.getPortfolios() != null) {
             for (PortfolioSnapshotEntry p : doc.getPortfolios()) {
                 boolean matches = targetPortfolioId == null || targetPortfolioId.equals(p.getPortfolioId());
-                if (!matches) continue;
+                if (!matches)
+                    continue;
 
                 double close = p.getClose() != null ? p.getClose() : 0.0;
-                open       += p.getOpen()   != null ? p.getOpen()   : close;
-                high       += p.getHigh()   != null ? p.getHigh()   : close;
-                low        += p.getLow()    != null ? p.getLow()    : close;
-                wealth     += close;
+                open += p.getOpen() != null ? p.getOpen() : close;
+                high += p.getHigh() != null ? p.getHigh() : close;
+                low += p.getLow() != null ? p.getLow() : close;
+                wealth += close;
                 investment += p.getTotalInvestment() != null ? p.getTotalInvestment() : 0.0;
                 if (p.getSessionDayGainLoss() != null) {
                     sessionDaySum += p.getSessionDayGainLoss();
@@ -302,7 +346,10 @@ public class PortfolioSnapshotService {
         } else if (targetPortfolioId == null) {
             // Pre-V2 legacy snapshot — ONLY safe for global queries (all portfolios)
             double fallback = doc.getTotalUserWealth() != null ? doc.getTotalUserWealth() : 0.0;
-            wealth = fallback; open = fallback; high = fallback; low = fallback;
+            wealth = fallback;
+            open = fallback;
+            high = fallback;
+            low = fallback;
             investment = doc.getTotalUserInvestment() != null ? doc.getTotalUserInvestment() : 0.0;
             if (doc.getSessionDayGainLoss() != null) {
                 sessionDaySum = doc.getSessionDayGainLoss();
@@ -315,7 +362,7 @@ public class PortfolioSnapshotService {
             return null; // Caller will filter this out
         }
 
-        double gainLoss    = wealth - investment;
+        double gainLoss = wealth - investment;
         double gainLossPct = investment > 0 ? (gainLoss / investment) * 100.0 : 0.0;
         // Keep both ternary arms as Double — mixing double + Double unboxes null → NPE.
         Double sessionDay = sessionDayCounted > 0 ? Double.valueOf(sessionDaySum) : doc.getSessionDayGainLoss();

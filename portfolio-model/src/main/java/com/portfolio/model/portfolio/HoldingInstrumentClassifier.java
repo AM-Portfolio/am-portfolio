@@ -50,7 +50,8 @@ public final class HoldingInstrumentClassifier {
             return false;
         }
         String u = isinOrSymbol.trim().toUpperCase(Locale.ROOT);
-        if (!u.startsWith("INF")) {
+        // Indian scheme ISINs are 12 chars (INF + 9). Never treat cash equities like INFY as MF.
+        if (u.length() != 12 || !u.startsWith("INF")) {
             return false;
         }
         return !looksLikeListedEtfTicker(u);
@@ -86,6 +87,48 @@ public final class HoldingInstrumentClassifier {
         return "-".equals(t) || "Unknown".equalsIgnoreCase(t);
     }
 
+    /**
+     * Sticky ETF/MF mosaic label on a non-ETF / non-scheme equity ticker — treat as missing.
+     */
+    static boolean isPoisonedProductSector(String sector, String symbol, String name) {
+        if (sector == null) {
+            return false;
+        }
+        String t = sector.trim();
+        boolean productBucket = SECTOR_ETF.equalsIgnoreCase(t) || SECTOR_MUTUAL_FUND.equalsIgnoreCase(t);
+        if (!productBucket) {
+            return false;
+        }
+        if (looksLikeListedEtfTicker(symbol) || nameSuggestsEtf(name)) {
+            return false;
+        }
+        if (isSchemeMfIsin(symbol) || nameSuggestsSchemeMf(name)) {
+            return false;
+        }
+        return true;
+    }
+
+    static boolean isPoisonedProductIndustry(String industry, String symbol, String name) {
+        if (industry == null) {
+            return false;
+        }
+        String t = industry.trim();
+        boolean productBucket = INDUSTRY_ETF.equalsIgnoreCase(t)
+                || INDUSTRY_MUTUAL_FUND.equalsIgnoreCase(t)
+                || SECTOR_ETF.equalsIgnoreCase(t)
+                || SECTOR_MUTUAL_FUND.equalsIgnoreCase(t);
+        if (!productBucket) {
+            return false;
+        }
+        if (looksLikeListedEtfTicker(symbol) || nameSuggestsEtf(name)) {
+            return false;
+        }
+        if (isSchemeMfIsin(symbol) || nameSuggestsSchemeMf(name)) {
+            return false;
+        }
+        return true;
+    }
+
     public static boolean looksLikeEtfOrScheme(String symbol, String isin) {
         if (looksLikeEtfSymbol(symbol)) {
             return true;
@@ -94,8 +137,7 @@ public final class HoldingInstrumentClassifier {
         if (id == null) {
             return false;
         }
-        String u = id.trim().toUpperCase(Locale.ROOT);
-        return u.startsWith("INF");
+        return isSchemeMfIsin(id);
     }
 
     public static boolean looksLikeEtfSymbol(String symbol) {
@@ -103,7 +145,8 @@ public final class HoldingInstrumentClassifier {
             return false;
         }
         String u = symbol.trim().toUpperCase(Locale.ROOT);
-        if (u.startsWith("INF")) {
+        // Full INF* scheme codes only — INFY / INFOMEDIA are cash equities, not ETFs.
+        if (isSchemeMfIsin(u)) {
             return true;
         }
         return looksLikeListedEtfTicker(u);
@@ -157,6 +200,16 @@ public final class HoldingInstrumentClassifier {
             return true;
         }
         return false;
+    }
+
+    public static boolean isSchemeMfHolding(String assetClass, String symbol, String isin, String name) {
+        if (quarantineEquityLtp(assetClass, symbol, isin, name)) {
+            return true;
+        }
+        if (looksLikeListedEtfTicker(symbol) || nameSuggestsEtf(name)) {
+            return false;
+        }
+        return isSchemeMfIsin(isin) || isSchemeMfIsin(symbol);
     }
 
     public static boolean nameSuggestsEtf(String name) {
@@ -222,8 +275,10 @@ public final class HoldingInstrumentClassifier {
                 || (isMutualFundDematClass(assetClass) && !nameSuggestsEtf(name) && isSchemeMfIsin(firstNonBlank(isin, symbol)))) {
             return SECTOR_MUTUAL_FUND;
         }
-        if (!isMissingSector(currentSector)) {
-            return currentSector.trim();
+        // Drop poisoned sticky ETF/MF sector on clear equity tickers (e.g. TCS labeled as ETF).
+        String sector = isPoisonedProductSector(currentSector, symbol, name) ? null : currentSector;
+        if (!isMissingSector(sector)) {
+            return sector.trim();
         }
         // Bare INF* without MF class still often means scheme — prefer MF over ETF mosaic.
         if (isSchemeMfIsin(firstNonBlank(isin, symbol)) && !looksLikeListedEtfTicker(symbol)) {
@@ -235,7 +290,7 @@ public final class HoldingInstrumentClassifier {
         if (looksUnlisted(symbol, isin, priceSource)) {
             return SECTOR_UNLISTED;
         }
-        return currentSector;
+        return sector;
     }
 
     public static String resolveIndustry(String currentIndustry, String symbol, String isin, String priceSource) {
@@ -256,8 +311,9 @@ public final class HoldingInstrumentClassifier {
                 || (isMutualFundDematClass(assetClass) && !nameSuggestsEtf(name) && isSchemeMfIsin(firstNonBlank(isin, symbol)))) {
             return INDUSTRY_MUTUAL_FUND;
         }
-        if (!isMissingSector(currentIndustry)) {
-            return currentIndustry.trim();
+        String industry = isPoisonedProductIndustry(currentIndustry, symbol, name) ? null : currentIndustry;
+        if (!isMissingSector(industry)) {
+            return industry.trim();
         }
         if (isSchemeMfIsin(firstNonBlank(isin, symbol)) && !looksLikeListedEtfTicker(symbol)) {
             return INDUSTRY_MUTUAL_FUND;
@@ -268,7 +324,7 @@ public final class HoldingInstrumentClassifier {
         if (looksUnlisted(symbol, isin, priceSource)) {
             return SECTOR_UNLISTED;
         }
-        return currentIndustry;
+        return industry;
     }
 
     public static String productClass(String symbol, String isin, String priceSource) {
@@ -280,8 +336,12 @@ public final class HoldingInstrumentClassifier {
         if (looksLikeListedEtfTicker(symbol) || nameSuggestsEtf(name)) {
             return PRODUCT_ETF;
         }
-        if (quarantineEquityLtp(assetClass, symbol, isin, name)
-                || (isMutualFundDematClass(assetClass) && !nameSuggestsEtf(name))) {
+        // Never blanket mutual_fund_demat → MF (INFY cash equity is often tagged demat).
+        if (isSchemeMfHolding(assetClass, symbol, isin, name)) {
+            return PRODUCT_MUTUAL_FUND;
+        }
+        // Bare INF* scheme codes are Mutual Funds, not ETF (listed ETF tickers already returned above).
+        if (isSchemeMfIsin(firstNonBlank(isin, symbol)) && !looksLikeListedEtfTicker(symbol)) {
             return PRODUCT_MUTUAL_FUND;
         }
         if (looksLikeEtfOrScheme(symbol, isin)) {

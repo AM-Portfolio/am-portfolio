@@ -20,8 +20,6 @@ vault:
       path: apps/data/preprod/services/am-auth
     infra:
       path: apps/data/preprod/infra/postgres
-    portfolio:
-      path: apps/data/preprod/services/am-portfolio
     parser:
       path: apps/data/preprod/services/am-parser
     market:
@@ -58,6 +56,7 @@ env:
   SPRING_PROFILES_ACTIVE: "preprod,security"
   REDIS_CACHE_ENABLED: "true"
   PORTFOLIO_REDIS_ENABLED: "true"
+  REDIS_KEY_PREFIX: "am-portfolio-preprod:"
   # Diversification A/B/C + always emit Volatility (incl. insufficient-hist placeholder)
   PORTFOLIO_INTEL_HEALTH_V2: "true"
   # Env list replaces am.security.public-paths defaults — keep Trade S2S paths.

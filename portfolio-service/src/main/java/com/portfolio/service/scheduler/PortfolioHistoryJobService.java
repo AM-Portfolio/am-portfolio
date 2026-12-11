@@ -26,16 +26,29 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Per-user history job orchestration: debounce, single-flight, generation rerun.
+ * Per-user history job orchestration: debounce, single-flight, generation
+ * rerun.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class PortfolioHistoryJobService {
 
+    @org.springframework.lang.Nullable
     private final PortfolioHistoryJobRedisService jobRedis;
     private final SnapshotCatchUpService snapshotCatchUpService;
     private final MeterRegistry meterRegistry;
+
+    private HistoryJobState fallbackState(String userId, HistoryJobMode mode, String targetPortfolioId) {
+        return HistoryJobState.builder()
+                .userId(userId)
+                .mode(mode)
+                .targetPortfolioId(targetPortfolioId)
+                .generation(1L)
+                .historyStatus(HistoryStatus.EMPTY)
+                .phase(HistoryJobPhase.READY)
+                .build();
+    }
 
     @Value("${app.history.job.debounce-seconds:15}")
     private int debounceSeconds;
@@ -52,25 +65,37 @@ public class PortfolioHistoryJobService {
             return null;
         }
         HistoryJobMode resolved = mode != null ? mode : HistoryJobMode.GAP;
-        HistoryJobState state = jobRedis.enqueue(userId, resolved, targetPortfolioId);
+        HistoryJobState state = jobRedis != null
+                ? jobRedis.enqueue(userId, resolved, targetPortfolioId)
+                : fallbackState(userId, resolved, targetPortfolioId);
         log.info("[HistoryJob] Enqueued userId={} mode={} targetPortfolioId={} generation={} debounceSec={}",
                 userId, resolved, targetPortfolioId, state.getGeneration(), debounceSeconds);
         scheduleDebounced(userId);
         return state;
     }
 
-    /** Dirty bump while a job is running / queued — same as re-enqueue with current mode. */
+    /**
+     * Dirty bump while a job is running / queued — same as re-enqueue with current
+     * mode.
+     */
     public void bumpDirty(String userId) {
         if (userId == null || userId.isBlank()) {
             return;
         }
-        HistoryJobState current = jobRedis.get(userId).orElse(null);
+        HistoryJobState current = jobRedis != null ? jobRedis.get(userId).orElse(null) : null;
         HistoryJobMode mode = current != null && current.getMode() != null ? current.getMode() : HistoryJobMode.FULL;
         String target = current != null ? current.getTargetPortfolioId() : null;
         enqueue(userId, mode, target);
     }
 
     public PortfolioHistoryStatusResponse getStatus(String userId) {
+        if (jobRedis == null) {
+            return PortfolioHistoryStatusResponse.builder()
+                    .historyStatus(HistoryStatus.EMPTY)
+                    .phase(HistoryJobPhase.READY)
+                    .coverageDays(0)
+                    .build();
+        }
         return jobRedis.get(userId)
                 .map(this::toStatusResponse)
                 .orElse(PortfolioHistoryStatusResponse.builder()
@@ -94,7 +119,7 @@ public class PortfolioHistoryJobService {
 
     void runJob(String userId) {
         pending.remove(userId);
-        var lockToken = jobRedis.tryLock(userId);
+        var lockToken = jobRedis != null ? jobRedis.tryLock(userId) : java.util.Optional.of("local");
         if (lockToken.isEmpty()) {
             log.warn("[HistoryJob] Lock busy userId={} — will rely on dirty generation rerun", userId);
             return;
@@ -105,11 +130,13 @@ public class PortfolioHistoryJobService {
             boolean rerun;
             do {
                 rerun = false;
-                if (!jobRedis.renewLock(userId, token)) {
+                if (jobRedis != null && !jobRedis.renewLock(userId, token)) {
                     log.warn("[HistoryJob] Lost lock ownership userId={} — abort worker", userId);
                     return;
                 }
-                HistoryJobState state = jobRedis.get(userId).orElse(null);
+                HistoryJobState state = jobRedis != null
+                        ? jobRedis.get(userId).orElse(null)
+                        : fallbackState(userId, HistoryJobMode.GAP, null);
                 if (state == null) {
                     return;
                 }
@@ -119,7 +146,8 @@ public class PortfolioHistoryJobService {
                 state.setPhase(HistoryJobPhase.BUILDING_90D);
                 state.setHistoryStatus(HistoryStatus.BUILDING);
                 state.setFailureReason(null);
-                jobRedis.save(state);
+                if (jobRedis != null)
+                    jobRedis.save(state);
 
                 MDC.put("generation", String.valueOf(genAtStart));
                 MDC.put("mode", state.getMode() != null ? state.getMode().name() : "");
@@ -137,11 +165,13 @@ public class PortfolioHistoryJobService {
                             state.getMode(),
                             state.getTargetPortfolioId(),
                             phase -> {
-                                jobRedis.renewLock(userId, token);
-                                HistoryJobState s = jobRedis.get(userId).orElse(state);
-                                s.setPhase(phase);
-                                s.setUpdatedAt(Instant.now());
-                                jobRedis.save(s);
+                                if (jobRedis != null) {
+                                    jobRedis.renewLock(userId, token);
+                                    HistoryJobState s = jobRedis.get(userId).orElse(state);
+                                    s.setPhase(phase);
+                                    s.setUpdatedAt(Instant.now());
+                                    jobRedis.save(s);
+                                }
                             });
                 } catch (Exception e) {
                     log.error("[HistoryJob] FAILED userId={} generation={}", userId, genAtStart, e);
@@ -152,7 +182,7 @@ public class PortfolioHistoryJobService {
                     return;
                 }
 
-                HistoryJobState after = jobRedis.get(userId).orElse(state);
+                HistoryJobState after = jobRedis != null ? jobRedis.get(userId).orElse(state) : state;
                 if (after.getGeneration() != genAtStart) {
                     log.info("[HistoryJob] Dirty generation during run userId={} start={} now={} — rerun",
                             userId, genAtStart, after.getGeneration());
@@ -167,13 +197,15 @@ public class PortfolioHistoryJobService {
                 after.setCoverageDays(result.daysWritten());
                 after.setUpdatedAt(Instant.now());
                 after.setFailureReason(null);
-                jobRedis.save(after);
+                if (jobRedis != null)
+                    jobRedis.save(after);
 
                 meterRegistry.counter("portfolio.history.jobs", "mode",
                         after.getMode() != null ? after.getMode().name() : "GAP",
                         "outcome", "success").increment();
 
-                log.info("[HistoryJob] READY userId={} daysWritten={} from={} to={} holdingsLoaded={} skippedIsin={} priced={} unpricedSkipped={} elapsedMs={}",
+                log.info(
+                        "[HistoryJob] READY userId={} daysWritten={} from={} to={} holdingsLoaded={} skippedIsin={} priced={} unpricedSkipped={} elapsedMs={}",
                         userId, result.daysWritten(), after.getHistoryFrom(), after.getHistoryTo(),
                         result.holdingsLoaded(), result.symbolsSkippedIsin(),
                         result.symbolsPriced(), result.symbolsUnpricedSkipped(),
@@ -182,7 +214,8 @@ public class PortfolioHistoryJobService {
                                 : -1);
             } while (rerun);
         } finally {
-            jobRedis.unlock(userId, token);
+            if (jobRedis != null)
+                jobRedis.unlock(userId, token);
             MDC.remove("userId");
             MDC.remove("generation");
             MDC.remove("mode");
@@ -195,7 +228,8 @@ public class PortfolioHistoryJobService {
         state.setHistoryStatus(HistoryStatus.EMPTY);
         state.setFailureReason(reason != null ? reason : "unknown");
         state.setUpdatedAt(Instant.now());
-        jobRedis.save(state);
+        if (jobRedis != null)
+            jobRedis.save(state);
     }
 
     private PortfolioHistoryStatusResponse toStatusResponse(HistoryJobState s) {

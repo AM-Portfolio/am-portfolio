@@ -391,6 +391,44 @@ public class TopMoverUtils {
         bd = bd.setScale(2, RoundingMode.HALF_UP);
         return bd.doubleValue();
     }
+
+    static void attachPortfolioPositionFields(
+            List<GainerLoser.StockMovement> rows,
+            Map<String, MarketData> marketData,
+            Map<String, Double> symbolToQuantity,
+            Map<String, Double> symbolToInvested) {
+        if (rows == null || rows.isEmpty() || symbolToQuantity == null || symbolToQuantity.isEmpty()) {
+            return;
+        }
+        for (GainerLoser.StockMovement row : rows) {
+            if (row == null || row.getSymbol() == null) {
+                continue;
+            }
+            double qty = symbolToQuantity.getOrDefault(row.getSymbol(), 0.0);
+            if (qty <= 0) {
+                continue;
+            }
+            row.setQuantity(roundToTwoDecimals(qty));
+            double last = row.getLastPrice();
+            if (last <= 0) {
+                MarketData md = AnalyticsUtils.resolveMarketData(marketData, row.getSymbol());
+                if (md != null && md.getLastPrice() != null) {
+                    last = md.getLastPrice();
+                }
+            }
+            if (last > 0) {
+                row.setMarketValue(roundToTwoDecimals(last * qty));
+            }
+            Double invested = symbolToInvested != null ? symbolToInvested.get(row.getSymbol()) : null;
+            if (invested != null && invested > 0) {
+                row.setInvestedAmount(roundToTwoDecimals(invested));
+                row.setAvgPrice(roundToTwoDecimals(invested / qty));
+                if (row.getMarketValue() != null) {
+                    row.setTotalReturn(roundToTwoDecimals(row.getMarketValue() - invested));
+                }
+            }
+        }
+    }
     
     /**
      * Build a complete GainerLoser response with top gainers and losers
@@ -401,32 +439,75 @@ public class TopMoverUtils {
      * @return GainerLoser response with top gainers and losers
      */
     public static GainerLoser buildTopMoversResponse(List<String> symbols, Map<String, MarketData> marketData, int limit, String id, boolean isPortfolio, Map<String, String> symbolSectors) {
+        return buildTopMoversResponse(symbols, marketData, limit, id, isPortfolio, symbolSectors, null, null);
+    }
+
+    /**
+     * Portfolio movers: rank by day ₹ impact (qty × day change) when quantities are known,
+     * and attach qty / invested / marketValue so the UI can render without local math.
+     */
+    public static GainerLoser buildTopMoversResponse(
+            List<String> symbols,
+            Map<String, MarketData> marketData,
+            int limit,
+            String id,
+            boolean isPortfolio,
+            Map<String, String> symbolSectors,
+            Map<String, Double> symbolToQuantity,
+            Map<String, Double> symbolToInvested) {
 
         log.debug("Building top movers response for {} {}", isPortfolio ? "portfolio" : "index", id);
-        
-        // Create maps to store performance metrics
+        int effectiveLimit = Math.max(limit, isPortfolio ? 5 : 1);
+
         Map<String, Double> symbolToPerformance = new HashMap<>();
         Map<String, Double> symbolToChangePercent = new HashMap<>();
-        
-        // Calculate performance metrics
         calculatePerformanceMetrics(symbols, marketData, symbolToPerformance, symbolToChangePercent);
-        
-        // Get top gainers and losers
-        List<GainerLoser.StockMovement> gainers = getTopGainers(marketData, symbolToPerformance, symbolToChangePercent, limit);
-        List<GainerLoser.StockMovement> losers = getTopLosers(marketData, symbolToPerformance, symbolToChangePercent, limit);
-        
-        // Add sector information if available
+
+        Map<String, Double> rankBy = symbolToPerformance;
+        if (isPortfolio && symbolToQuantity != null && !symbolToQuantity.isEmpty()) {
+            Map<String, Double> dayImpact = new HashMap<>();
+            for (Map.Entry<String, Double> e : symbolToChangePercent.entrySet()) {
+                String sym = e.getKey();
+                MarketData md = AnalyticsUtils.resolveMarketData(marketData, sym);
+                if (md == null) {
+                    continue;
+                }
+                double qty = symbolToQuantity.getOrDefault(sym, 0.0);
+                if (qty <= 0) {
+                    continue;
+                }
+                Double rawLast = md.getLastPrice();
+                double last = rawLast != null && rawLast > 0
+                        ? rawLast
+                        : (md.getOhlc() != null ? md.getOhlc().getClose() : 0.0);
+                Double prev = md.getPreviousClose();
+                if (prev == null || prev <= 0 || last <= 0) {
+                    continue;
+                }
+                dayImpact.put(sym, qty * (last - prev));
+            }
+            if (!dayImpact.isEmpty()) {
+                rankBy = dayImpact;
+            }
+        }
+
+        List<GainerLoser.StockMovement> gainers =
+                getTopGainers(marketData, rankBy, symbolToChangePercent, effectiveLimit);
+        List<GainerLoser.StockMovement> losers =
+                getTopLosers(marketData, rankBy, symbolToChangePercent, effectiveLimit);
+
         if (symbolSectors != null) {
             gainers.forEach(gainer -> {
                 String sector = symbolSectors.getOrDefault(gainer.getSymbol(), "Unknown");
                 gainer.setSector(sector);
             });
-            
             losers.forEach(loser -> {
                 String sector = symbolSectors.getOrDefault(loser.getSymbol(), "Unknown");
                 loser.setSector(sector);
             });
         }
+        attachPortfolioPositionFields(gainers, marketData, symbolToQuantity, symbolToInvested);
+        attachPortfolioPositionFields(losers, marketData, symbolToQuantity, symbolToInvested);
         
         // Build and return the response
         java.time.ZoneId ist = java.time.ZoneId.of("Asia/Kolkata");

@@ -34,7 +34,7 @@ import lombok.experimental.SuperBuilder;
         def = "{'owner': 1, 'brokerType': 1, 'familyMemberId': 1}",
         unique = true,
         partialFilter = "{'portfolioKind':'BROKER','brokerType':{'$in':["
-                + "'DHAN','ZERODHA','MSTOCK','GROWW','GROW','KOTAK','ANGEL_ONE','UPSTOX','FYERS','HDFC','CDSL','NPS'"
+                + "'DHAN','ZERODHA','MSTOCK','GROWW','GROW','KOTAK','ANGEL_ONE','UPSTOX','FYERS','HDFC','CDSL','EMAIL','NPS'"
                 + "]}}")
 // CAS_DEMAT: one book per demat BOID (or mf:cas sentinel).
 @org.springframework.data.mongodb.core.index.CompoundIndex(
@@ -48,6 +48,10 @@ import lombok.experimental.SuperBuilder;
         def = "{'owner': 1}",
         unique = true,
         partialFilter = "{'portfolioKind':'DEMO'}")
+// Fast owner + kind scans for getPortfoliosByUserId & broker/household filters.
+@org.springframework.data.mongodb.core.index.CompoundIndex(
+        name = "owner_kind_idx",
+        def = "{'owner': 1, 'portfolioKind': 1}")
 public class PortfolioDocument extends BaseDocument {
     @Field("name")
     private String name;

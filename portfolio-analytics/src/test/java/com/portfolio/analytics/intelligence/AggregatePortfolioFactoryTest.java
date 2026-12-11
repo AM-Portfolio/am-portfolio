@@ -116,6 +116,37 @@ class AggregatePortfolioFactoryTest {
     }
 
     @Test
+    void includesDemoWhenNoRealBroker() {
+        EquityModel line = equity("TCS", 2, 50.0);
+        line.setCurrentValue(5_000.0);
+        PortfolioModelV1 demo = PortfolioModelV1.builder()
+                .id(UUID.randomUUID())
+                .name("Demo Portfolio")
+                .owner("user-1")
+                .portfolioKind(PortfolioKind.DEMO)
+                .equityModels(List.of(line))
+                .build();
+        PortfolioModelV1 merged = factory.mergeBrokerBooks("user-1", List.of(demo));
+        assertEquals(1, merged.getEquityModels().size());
+        assertEquals(2.0, merged.getEquityModels().get(0).getQuantity(), 1e-9);
+    }
+
+    @Test
+    void excludesDemoWhenRealBrokerExists() {
+        PortfolioModelV1 demo = PortfolioModelV1.builder()
+                .id(UUID.randomUUID())
+                .name("Demo Portfolio")
+                .owner("user-1")
+                .portfolioKind(PortfolioKind.DEMO)
+                .equityModels(List.of(equity("TCS", 100, 50.0)))
+                .build();
+        PortfolioModelV1 broker = broker("z", BrokerType.ZERODHA, equity("TCS", 2, 50.0));
+        PortfolioModelV1 merged = factory.mergeBrokerBooks("user-1", List.of(demo, broker));
+        assertEquals(1, merged.getEquityModels().size());
+        assertEquals(2.0, merged.getEquityModels().get(0).getQuantity(), 1e-9);
+    }
+
+    @Test
     void brokerBookValuesSkipsZeroCurrent() {
         PortfolioModelV1 zero = PortfolioModelV1.builder()
                 .id(UUID.randomUUID())
@@ -155,6 +186,23 @@ class AggregatePortfolioFactoryTest {
                 .build();
         var values = AggregatePortfolioFactory.brokerBookValues(List.of(zerodha));
         assertEquals(930_000.0, values.get("Zerodha"), 1e-9);
+    }
+
+    @Test
+    void brokerBookValuesPrefersLineMarksOverStaleStoredTotal() {
+        EquityModel line = equity("TCS", 10, 100.0);
+        line.setCurrentValue(1_380_000.0);
+        PortfolioModelV1 zerodha = PortfolioModelV1.builder()
+                .id(UUID.randomUUID())
+                .name("Zerodha")
+                .owner("user-1")
+                .brokerType(BrokerType.ZERODHA)
+                .portfolioKind(PortfolioKind.BROKER)
+                .totalValue(1_310_000.0)
+                .equityModels(List.of(line))
+                .build();
+        var values = AggregatePortfolioFactory.brokerBookValues(List.of(zerodha));
+        assertEquals(1_380_000.0, values.get("Zerodha"), 1e-9);
     }
 
     @Test

@@ -17,6 +17,8 @@ import lombok.experimental.SuperBuilder;
 @NoArgsConstructor
 @AllArgsConstructor
 @Document(collection = "securities")
+@org.springframework.data.mongodb.core.index.CompoundIndex(name = "key_symbol_idx", def = "{'key.symbol': 1}")
+@org.springframework.data.mongodb.core.index.CompoundIndex(name = "key_isin_idx", def = "{'key.isin': 1}")
 public class SecurityDocument extends BaseDocument {
     private KeyInfo key;
     private SecurityMetadata metadata;

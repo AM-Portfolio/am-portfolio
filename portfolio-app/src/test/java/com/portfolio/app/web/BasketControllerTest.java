@@ -85,6 +85,9 @@ class BasketControllerTest {
     @MockBean
     private BasketDraftService basketDraftService;
 
+    @MockBean
+    private com.portfolio.basket.service.EnrichedEtfService enrichedEtfService;
+
     @Test
     void getMyBaskets_ReturnsSummaries() throws Exception {
         String userId = "user-123";

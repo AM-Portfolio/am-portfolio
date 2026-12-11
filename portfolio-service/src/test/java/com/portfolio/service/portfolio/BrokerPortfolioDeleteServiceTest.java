@@ -48,7 +48,8 @@ class BrokerPortfolioDeleteServiceTest {
                 holdingsRedisService,
                 summaryRedisService,
                 intelligenceRedisService,
-                deleteNotifier);
+                deleteNotifier,
+                null);
     }
 
     @Test
@@ -233,6 +234,7 @@ class BrokerPortfolioDeleteServiceTest {
                 holdingsRedisService,
                 summaryRedisService,
                 intelligenceRedisService,
+                null,
                 null);
         UUID portfolioId = UUID.randomUUID();
         String ownerId = "owner-" + UUID.randomUUID();

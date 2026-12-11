@@ -221,4 +221,105 @@ class MarketDataServiceSessionCloseTest {
         assertEquals(1510.0, result.get("INFY").getLastPrice());
         verify(marketDataApiClient, never()).getOhlcData(anyList(), anyString(), anyBoolean());
     }
+
+    @Test
+    void normalPath_usesConfiguredWaveTimeout_waitsPast800ms() {
+        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(false);
+        when(stockPriceMongoService.getPrices(anyList())).thenReturn(Map.of());
+
+        MarketDataResponseWrapper wrapper = new MarketDataResponseWrapper();
+        MarketDataResponse response = new MarketDataResponse();
+        response.setLastPrice(2664.6);
+        response.setPreviousClose(2546.0);
+        wrapper.setData(Map.of("TCS", response));
+        when(marketDataApiClient.getOhlcData(eq(List.of("TCS")), anyString(), anyBoolean()))
+                .thenReturn(Mono.fromCallable(() -> {
+                    Thread.sleep(950L);
+                    return wrapper;
+                }));
+
+        Map<String, MarketData> result =
+                marketDataService.getMarketData(List.of("TCS"), QuoteFreshness.NORMAL);
+
+        MarketData tcs = result.get("TCS");
+        assertNotNull(tcs, "NORMAL OHLC call >800ms must not be dropped by waveTimeoutMs");
+        assertEquals(2664.6, tcs.getLastPrice(), 0.01);
+        assertEquals(2546.0, tcs.getPreviousClose(), 0.01);
+    }
+
+    @Test
+    void ohlcFallback_neverWritesToMongoStockPricesCache() {
+        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(false);
+        when(stockPriceMongoService.getPrices(anyList())).thenReturn(Map.of());
+
+        MarketDataResponseWrapper wrapper = new MarketDataResponseWrapper();
+        MarketDataResponse response = new MarketDataResponse();
+        response.setLastPrice(2664.6);
+        response.setPreviousClose(2546.0);
+        wrapper.setData(Map.of("TCS", response));
+        when(marketDataApiClient.getOhlcData(eq(List.of("TCS")), anyString(), anyBoolean()))
+                .thenReturn(Mono.just(wrapper));
+
+        Map<String, MarketData> result =
+                marketDataService.getMarketData(List.of("TCS"), QuoteFreshness.NORMAL);
+
+        assertEquals(2664.6, result.get("TCS").getLastPrice(), 0.01);
+        verify(stockPriceMongoService, never()).saveAll(anyList());
+    }
+
+    @Test
+    void afterHours_acceptsTodaysClosingTickBefore1530() {
+        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(false);
+        LocalDateTime closingTickTime = LocalDateTime.now(IST).withHour(15).withMinute(29).withSecond(0).withNano(0);
+        com.am.common.amcommondata.document.price.StockPriceDocument closingTick =
+                com.am.common.amcommondata.document.price.StockPriceDocument.builder()
+                        .symbol("TCS")
+                        .lastPrice(2664.6)
+                        .previousClose(2546.0)
+                        .updatedAt(closingTickTime)
+                        .build();
+        when(stockPriceMongoService.getPrices(eq(List.of("TCS"))))
+                .thenReturn(Map.of("TCS", closingTick));
+
+        Map<String, MarketData> result =
+                marketDataService.getMarketData(List.of("TCS"), QuoteFreshness.NORMAL);
+
+        MarketData tcs = result.get("TCS");
+        assertNotNull(tcs);
+        assertEquals(2664.6, tcs.getLastPrice(), 0.01);
+        assertEquals(2546.0, tcs.getPreviousClose(), 0.01);
+        verify(marketDataApiClient, never()).getOhlcData(anyList(), anyString(), anyBoolean());
+    }
+
+    @Test
+    void afterHours_rejectsPostClosePollutedTickAfter1600_fallsBackToOhlc() {
+        when(portfolioMarketDataRedisService.isCashMarketHours()).thenReturn(false);
+        LocalDateTime postCloseTickTime = LocalDateTime.now(IST).withHour(16).withMinute(15).withSecond(0).withNano(0);
+        com.am.common.amcommondata.document.price.StockPriceDocument stalePostClose =
+                com.am.common.amcommondata.document.price.StockPriceDocument.builder()
+                        .symbol("TCS")
+                        .lastPrice(2681.0)
+                        .previousClose(2500.0)
+                        .updatedAt(postCloseTickTime)
+                        .build();
+        when(stockPriceMongoService.getPrices(eq(List.of("TCS"))))
+                .thenReturn(Map.of("TCS", stalePostClose));
+
+        MarketDataResponseWrapper wrapper = new MarketDataResponseWrapper();
+        MarketDataResponse response = new MarketDataResponse();
+        response.setLastPrice(2673.1);
+        response.setPreviousClose(2664.6);
+        wrapper.setData(Map.of("TCS", response));
+        when(marketDataApiClient.getOhlcData(eq(List.of("TCS")), anyString(), anyBoolean()))
+                .thenReturn(Mono.just(wrapper));
+
+        Map<String, MarketData> result =
+                marketDataService.getMarketData(List.of("TCS"), QuoteFreshness.NORMAL);
+
+        MarketData tcs = result.get("TCS");
+        assertNotNull(tcs);
+        assertEquals(2673.1, tcs.getLastPrice(), 0.01);
+        assertEquals(2664.6, tcs.getPreviousClose(), 0.01);
+        verify(marketDataApiClient, atLeastOnce()).getOhlcData(eq(List.of("TCS")), anyString(), anyBoolean());
+    }
 }

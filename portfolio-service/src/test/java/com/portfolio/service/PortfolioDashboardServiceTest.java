@@ -37,12 +37,12 @@ class PortfolioDashboardServiceTest {
         TimeInterval interval = TimeInterval.ONE_DAY;
         PortfolioSummaryV1 expected = PortfolioSummaryV1.builder().build();
 
-        when(portfolioOverviewService.overviewPortfolio(userId, interval)).thenReturn(expected);
+        when(portfolioOverviewService.overviewPortfolio(userId, interval, (String) null)).thenReturn(expected);
 
         PortfolioSummaryV1 result = portfolioDashboardService.overviewPortfolio(userId, interval);
 
         assertEquals(expected, result);
-        verify(portfolioOverviewService).overviewPortfolio(userId, interval);
+        verify(portfolioOverviewService).overviewPortfolio(userId, interval, (String) null);
     }
 
     @Test
@@ -64,7 +64,8 @@ class PortfolioDashboardServiceTest {
         String userId = "u1";
         PortfolioHoldings expected = new PortfolioHoldings();
 
-        when(portfolioHoldingsService.getPortfolioHoldings(userId, TimeInterval.ONE_DAY)).thenReturn(expected);
+        when(portfolioHoldingsService.getPortfolioHoldings(userId, TimeInterval.ONE_DAY, true, (String) null))
+                .thenReturn(expected);
 
         PortfolioHoldings result = portfolioDashboardService.getPortfolioHoldings(userId, TimeInterval.ONE_DAY);
 

@@ -50,11 +50,17 @@ public class RedisConfig {
     @Value("${spring.data.redis.port:6379}")
     private int redisPort;
 
-    @Value("${spring.data.redis.password}")
+    @Value("${spring.data.redis.password:}")
     private String redisPassword;
+
+    @Value("${spring.data.redis.username:}")
+    private String redisUsername;
 
     @Value("${market.data.cache.ttl.seconds:300}")
     private long cacheTimeToLiveSeconds;
+
+    @Value("${spring.data.redis.timeout-ms:350}")
+    private long redisCommandTimeoutMs = 350L;
 
     @Autowired
     private ObservationRegistry observationRegistry;
@@ -65,31 +71,47 @@ public class RedisConfig {
     @Bean
     public RedisConnectionFactory redisConnectionFactory() {
         RedisStandaloneConfiguration redisConfig = new RedisStandaloneConfiguration();
-        
-        log.info("Redis connection details - Host: {}, Port: {}", redisHost, redisPort);
-        log.info("Redis password is {}", redisPassword != null && !redisPassword.isEmpty() ? "provided" : "not provided");
-        
+
+        log.info("Redis connection details - Host: {}, Port: {}, Username: {}",
+                redisHost, redisPort,
+                redisUsername != null && !redisUsername.isBlank() ? redisUsername : "(default)");
+        log.info("Redis password is {}",
+                redisPassword != null && !redisPassword.isEmpty() ? "provided" : "not provided");
+
         redisConfig.setHostName(redisHost);
         redisConfig.setPort(redisPort);
-        
+
+        // Kind in-cluster Redis uses requirepass only. Vault still injects Contabo ACL
+        // user
+        // dig_vault_seed, which gets NOPERM on portfolio:* — skip username on
+        // *.svc.cluster.local.
+        boolean inClusterRedis = redisHost != null && redisHost.contains(".svc.cluster.local");
+        if (!inClusterRedis && redisUsername != null && !redisUsername.isBlank()) {
+            redisConfig.setUsername(redisUsername);
+        } else if (inClusterRedis && redisUsername != null && !redisUsername.isBlank()) {
+            log.info("Skipping Redis ACL username on in-cluster host {}", redisHost);
+        }
+
         if (redisPassword != null && !redisPassword.isEmpty()) {
-            log.info("Setting Redis password for authentication");
             redisConfig.setPassword(redisPassword);
         } else {
             log.warn("No Redis password provided, connecting without authentication");
         }
 
-        // 5s command timeout + Micrometer tracing for Redis spans.
-        // Safe only if no Redis I/O runs during bean @PostConstruct: tracing finish() on the
-        // epoll thread can resolve Spring beans (Prometheus exemplars); that deadlocks if the
-        // factory lock is still held. ETF warm moved to ApplicationReadyEvent for that reason.
+        // 1s command timeout + Micrometer tracing for Redis spans (fail-open fast).
+        // Safe only if no Redis I/O runs during bean @PostConstruct: tracing finish()
+        // on the
+        // epoll thread can resolve Spring beans (Prometheus exemplars); that deadlocks
+        // if the
+        // factory lock is still held. ETF warm moved to ApplicationReadyEvent for that
+        // reason.
         LettuceClientConfiguration clientConfig = LettuceClientConfiguration.builder()
-            .commandTimeout(Duration.ofSeconds(5))
-            .clientResources(DefaultClientResources.builder()
-                .tracing(new MicrometerTracing(observationRegistry, "redis"))
-                .build())
-            .build();
-        
+                .commandTimeout(Duration.ofMillis(Math.max(150L, redisCommandTimeoutMs)))
+                .clientResources(DefaultClientResources.builder()
+                        .tracing(new MicrometerTracing(observationRegistry, "redis"))
+                        .build())
+                .build();
+
         return new LettuceConnectionFactory(redisConfig, clientConfig);
     }
 
@@ -100,36 +122,40 @@ public class RedisConfig {
         ObjectMapper objectMapper = new ObjectMapper();
         objectMapper.registerModule(new JavaTimeModule());
         objectMapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
-        // Never crash on unknown fields from Redis — schema may evolve between deployments
+        // Never crash on unknown fields from Redis — schema may evolve between
+        // deployments
         objectMapper.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         return objectMapper;
     }
-    
+
     /**
      * Creates a RedisTemplate for the given connection factory and target class.
      *
-     * @param <T> the type parameter
+     * @param <T>               the type parameter
      * @param connectionFactory the Redis connection factory
-     * @param targetClass the target class for serialization
+     * @param targetClass       the target class for serialization
      * @return a configured RedisTemplate instance
      */
-    private <T> RedisTemplate<String, T> createRedisTemplate(RedisConnectionFactory connectionFactory, Class<T> targetClass) {
-        RedisTemplate<String, T> template = growthBookService != null 
-            ? new FeatureFlaggedRedisTemplate<>(growthBookService) 
-            : new RedisTemplate<>();
+    private <T> RedisTemplate<String, T> createRedisTemplate(RedisConnectionFactory connectionFactory,
+            Class<T> targetClass) {
+        RedisTemplate<String, T> template = growthBookService != null
+                ? new FeatureFlaggedRedisTemplate<>(growthBookService)
+                : new RedisTemplate<>();
         template.setConnectionFactory(connectionFactory);
         template.setKeySerializer(new StringRedisSerializer());
-        
-        // Create Jackson serializer with JSR310 support using the non-deprecated approach
+
+        // Create Jackson serializer with JSR310 support using the non-deprecated
+        // approach
         ObjectMapper objectMapper = new ObjectMapper();
         objectMapper.registerModule(new JavaTimeModule());
         objectMapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
-        // Production safety: don't crash if cached JSON has fields not in the current model
+        // Production safety: don't crash if cached JSON has fields not in the current
+        // model
         objectMapper.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
-        
+
         // Use the newer constructor that takes the ObjectMapper directly
         Jackson2JsonRedisSerializer<T> serializer = new Jackson2JsonRedisSerializer<>(objectMapper, targetClass);
-        
+
         template.setValueSerializer(serializer);
         template.setHashKeySerializer(new StringRedisSerializer());
         template.setHashValueSerializer(serializer);
@@ -143,17 +169,20 @@ public class RedisConfig {
     }
 
     @Bean
-    public RedisTemplate<String, PortfolioAnalysis> portfolioAnalysisRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, PortfolioAnalysis> portfolioAnalysisRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(connectionFactory, PortfolioAnalysis.class);
     }
 
     @Bean
-    public RedisTemplate<String, PortfolioHoldings> portfolioHoldingsRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, PortfolioHoldings> portfolioHoldingsRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(connectionFactory, PortfolioHoldings.class);
     }
 
     @Bean
-    public RedisTemplate<String, PortfolioSummaryV1> portfolioSummaryRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, PortfolioSummaryV1> portfolioSummaryRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(connectionFactory, PortfolioSummaryV1.class);
     }
 
@@ -163,23 +192,28 @@ public class RedisConfig {
     }
 
     @Bean
-    public RedisTemplate<String, StockIndicesEventDataCache> stockIndicesRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, StockIndicesEventDataCache> stockIndicesRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(connectionFactory, StockIndicesEventDataCache.class);
     }
 
     @Bean
-    public RedisTemplate<String, com.portfolio.model.portfolio.IntradayDataPoint[]> portfolioIntradayRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, com.portfolio.model.portfolio.IntradayDataPoint[]> portfolioIntradayRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(connectionFactory, com.portfolio.model.portfolio.IntradayDataPoint[].class);
     }
 
     @Bean
-    public RedisTemplate<String, IndexIndices> marketIndexIndicesRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, IndexIndices> marketIndexIndicesRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(connectionFactory, IndexIndices.class);
     }
-    
+
     /**
-     * Creates a generic RedisTemplate bean that can be used for general Redis operations.
-     * This bean is marked as @Primary so it will be the default when autowiring RedisTemplate.
+     * Creates a generic RedisTemplate bean that can be used for general Redis
+     * operations.
+     * This bean is marked as @Primary so it will be the default when autowiring
+     * RedisTemplate.
      *
      * @param connectionFactory the Redis connection factory
      * @return a configured RedisTemplate instance for generic Object values
@@ -187,33 +221,40 @@ public class RedisConfig {
     @Bean
     public org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate(
             RedisConnectionFactory connectionFactory) {
+        if (growthBookService != null) {
+            FeatureFlaggedStringRedisTemplate template = new FeatureFlaggedStringRedisTemplate(growthBookService);
+            template.setConnectionFactory(connectionFactory);
+            template.afterPropertiesSet();
+            return template;
+        }
         return new org.springframework.data.redis.core.StringRedisTemplate(connectionFactory);
     }
 
     @Bean
     @Primary
     public RedisTemplate<String, Object> redisTemplate(RedisConnectionFactory connectionFactory) {
-        RedisTemplate<String, Object> template = growthBookService != null 
-            ? new FeatureFlaggedRedisTemplate<>(growthBookService) 
-            : new RedisTemplate<>();
+        RedisTemplate<String, Object> template = growthBookService != null
+                ? new FeatureFlaggedRedisTemplate<>(growthBookService)
+                : new RedisTemplate<>();
         template.setConnectionFactory(connectionFactory);
-        
+
         ObjectMapper mapper = new ObjectMapper();
         mapper.findAndRegisterModules();
-        
+
         // Use the newer constructor that takes the ObjectMapper directly
         Jackson2JsonRedisSerializer<Object> serializer = new Jackson2JsonRedisSerializer<>(mapper, Object.class);
-        
+
         template.setKeySerializer(new StringRedisSerializer());
         template.setValueSerializer(serializer);
         template.setHashKeySerializer(new StringRedisSerializer());
         template.setHashValueSerializer(serializer);
-        
+
         return template;
     }
 
     @Bean
-    public RedisTemplate<String, com.portfolio.model.market.MarketData> portfolioMarketDataRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, com.portfolio.model.market.MarketData> portfolioMarketDataRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(connectionFactory, com.portfolio.model.market.MarketData.class);
     }
 
@@ -223,7 +264,8 @@ public class RedisConfig {
     }
 
     @Bean
-    public RedisTemplate<String, CachedSecurityMatch> basketSecurityMatchRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, CachedSecurityMatch> basketSecurityMatchRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(connectionFactory, CachedSecurityMatch.class);
     }
 
@@ -240,8 +282,15 @@ public class RedisConfig {
     }
 
     @Bean
-    public RedisTemplate<String, com.portfolio.model.analytics.intelligence.CachedIntelligenceHistory>
-            portfolioIntelligenceHistoryRedisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, com.portfolio.model.analytics.response.AdvancedAnalyticsResponse> portfolioAdvancedRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
+        return createRedisTemplate(connectionFactory,
+                com.portfolio.model.analytics.response.AdvancedAnalyticsResponse.class);
+    }
+
+    @Bean
+    public RedisTemplate<String, com.portfolio.model.analytics.intelligence.CachedIntelligenceHistory> portfolioIntelligenceHistoryRedisTemplate(
+            RedisConnectionFactory connectionFactory) {
         return createRedisTemplate(
                 connectionFactory, com.portfolio.model.analytics.intelligence.CachedIntelligenceHistory.class);
     }

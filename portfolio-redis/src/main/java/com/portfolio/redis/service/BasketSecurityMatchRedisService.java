@@ -20,7 +20,8 @@ import com.portfolio.model.basket.cache.CachedSecurityMatch;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * L2 Redis cache for security name → ISIN matches used by basket enrichment. Fail-open.
+ * L2 Redis cache for security name → ISIN matches used by basket enrichment.
+ * Fail-open.
  */
 @Service
 @Slf4j
@@ -29,7 +30,7 @@ public class BasketSecurityMatchRedisService {
     @Value("${cache.redis.enabled:true}")
     private boolean isRedisEnabled;
 
-    @Value("${spring.data.redis.basket-secmatch.key-prefix:basket:secmatch:}")
+    @Value("${spring.data.redis.basket-secmatch.key-prefix:${REDIS_KEY_PREFIX:portfolio:}basket:secmatch:}")
     private String keyPrefix;
 
     @Value("${spring.data.redis.basket-secmatch.ttl:21600}")
@@ -82,15 +83,15 @@ public class BasketSecurityMatchRedisService {
             return;
         }
         try {
-            Duration ttl = Duration.ofSeconds(ttlSeconds);
+            Map<String, CachedSecurityMatch> keyed = new HashMap<>();
             for (Map.Entry<String, CachedSecurityMatch> entry : matches.entrySet()) {
-                if (entry.getKey() == null || entry.getValue() == null) {
-                    continue;
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    keyed.put(buildKey(entry.getKey()), entry.getValue());
                 }
-                basketSecurityMatchRedisTemplate.opsForValue().set(buildKey(entry.getKey()), entry.getValue(), ttl);
             }
-            log.info("Basket secmatch L2 put count={} ttl={}s", matches.size(), ttlSeconds);
-        } catch (Exception e) {
+            RedisPipelineSupport.pipelineSetEx(basketSecurityMatchRedisTemplate, keyed, ttlSeconds);
+            log.debug("Basket secmatch L2 put count={} ttl={}s", keyed.size(), ttlSeconds);
+        } catch (Throwable e) {
             log.warn("Basket secmatch L2 put failed — fail-open: {}", e.getMessage());
         }
     }

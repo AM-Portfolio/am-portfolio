@@ -8,10 +8,13 @@ import com.am.common.amcommondata.service.PortfolioService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import com.portfolio.redis.service.PortfolioSummaryRedisService;
+import com.portfolio.redis.session.CashSessionClock;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -38,12 +41,17 @@ class NewUserPortfolioFallbackServiceTest {
 
     @Mock private PortfolioService portfolioService;
     @Mock private StringRedisTemplate redisTemplate;
+    @Mock private ObjectProvider<PortfolioSummaryRedisService> portfolioSummaryRedis;
+    @Mock private ObjectProvider<CashSessionClock> cashSessionClock;
     @Mock private ValueOperations<String, String> valueOperations;
     @InjectMocks private NewUserPortfolioFallbackService service;
 
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(service, "demoPortfolioId", TEMPLATE_ID);
+        ReflectionTestUtils.setField(service, "redisKeyPrefix", "portfolio:");
+        lenient().when(portfolioSummaryRedis.getIfAvailable()).thenReturn(null);
+        lenient().when(cashSessionClock.getIfAvailable()).thenReturn(null);
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         lenient().when(valueOperations.get(anyString())).thenReturn(null);
     }
@@ -158,7 +166,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .build();
 
         when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(Collections.emptyList());
-        when(valueOperations.get("demo:personal:" + USER)).thenReturn(personalId.toString());
+        when(valueOperations.get("portfolio:demo:personal:" + USER)).thenReturn(personalId.toString());
         when(portfolioService.getPortfolioById(personalId)).thenReturn(deleted);
         when(portfolioService.getPortfolioById(TEMPLATE_UUID)).thenReturn(template);
         when(portfolioService.restoreSoftDeletedAsDemo(eq(personalId.toString()), eq(USER), any()))
@@ -196,7 +204,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .build();
 
         when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(List.of(paper));
-        when(valueOperations.get("demo:personal:" + USER)).thenReturn(paperId.toString());
+        when(valueOperations.get("portfolio:demo:personal:" + USER)).thenReturn(paperId.toString());
         when(portfolioService.getPortfolioById(paperId)).thenReturn(paper);
         when(portfolioService.getPortfolioById(TEMPLATE_UUID)).thenReturn(template);
         when(portfolioService.createPortfolio(any())).thenReturn(cloned);
@@ -206,7 +214,7 @@ class NewUserPortfolioFallbackServiceTest {
         assertThat(demo).isNotNull();
         assertThat(demo.getId()).isEqualTo(clonedId);
         verify(portfolioService, never()).restoreSoftDeletedAsDemo(any(), any(), any());
-        verify(redisTemplate).delete("demo:personal:" + USER);
+        verify(redisTemplate).delete("portfolio:demo:personal:" + USER);
         verify(portfolioService).createPortfolio(any());
     }
 
@@ -220,7 +228,7 @@ class NewUserPortfolioFallbackServiceTest {
                 .build();
 
         when(portfolioService.getPortfoliosByUserId(USER)).thenReturn(Collections.emptyList());
-        when(valueOperations.get("demo:personal:" + USER)).thenReturn(personalId.toString());
+        when(valueOperations.get("portfolio:demo:personal:" + USER)).thenReturn(personalId.toString());
         when(portfolioService.getPortfolioById(personalId)).thenReturn(activeDemo);
 
         PortfolioModelV1 demo = service.ensurePersonalDemoLifecycle(USER);

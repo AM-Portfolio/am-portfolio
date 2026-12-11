@@ -10,9 +10,13 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.stream.Collectors;
 
 /**
@@ -28,6 +32,9 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 @Slf4j
 public class PortfolioEquitySymbolNormalizer {
+
+    private static final int NAME_QUERY_CHUNK_SIZE = 40;
+    private static final Duration NAME_QUERY_TIMEOUT = Duration.ofSeconds(5);
 
     private final TradingSymbolResolver tradingSymbolResolver;
     private final MarketDataApiClient marketDataApiClient;
@@ -56,12 +63,26 @@ public class PortfolioEquitySymbolNormalizer {
             resolvedByIsin = tradingSymbolResolver.resolveTradingSymbols(isinsToResolve);
         }
 
+        Instant started = Instant.now();
+        List<String> names = new ArrayList<>();
+        for (EquityModel equity : equities) {
+            if (equity == null) continue;
+            String isin = extractIsin(equity);
+            if (isin != null && resolvedByIsin.containsKey(isin)) continue;
+            String name = normalizedNameQuery(equity.getName());
+            if (name != null) names.add(name);
+        }
+        Map<String, String> resolvedByName = resolveNames(names);
+
         for (EquityModel equity : equities) {
             if (equity == null) {
                 continue;
             }
-            applyResolvedSymbol(equity, resolvedByIsin);
+            applyResolvedSymbol(equity, resolvedByIsin, resolvedByName);
         }
+        log.info("[PortfolioImport] equity normalization holdings={} isinQueries={} nameQueries={} elapsedMs={}",
+                equities.size(), isinsToResolve.size(), resolvedByName.size(),
+                Duration.between(started, Instant.now()).toMillis());
     }
 
     private String extractIsin(EquityModel e) {
@@ -74,7 +95,8 @@ public class PortfolioEquitySymbolNormalizer {
         return null;
     }
 
-    private void applyResolvedSymbol(EquityModel equity, Map<String, String> resolvedByIsin) {
+    private void applyResolvedSymbol(EquityModel equity, Map<String, String> resolvedByIsin,
+            Map<String, String> resolvedByName) {
         String isinKey = extractIsin(equity);
 
         if ((equity.getIsin() == null || equity.getIsin().isBlank())
@@ -92,7 +114,8 @@ public class PortfolioEquitySymbolNormalizer {
 
         // 2) COMPANY_NAME via market-data only (never invented compact names).
         if (equity.getName() != null && !equity.getName().isBlank()) {
-            String byName = lookupByName(equity.getName());
+            String query = normalizedNameQuery(equity.getName());
+            String byName = query == null ? null : resolvedByName.get(query.toUpperCase(Locale.ROOT));
             if (byName != null
                     && !HoldingInstrumentClassifier.isUnsafeNameToTickerMap(equity.getName(), byName)
                     && applyTicker(equity, byName, isinKey)) {
@@ -196,43 +219,45 @@ public class PortfolioEquitySymbolNormalizer {
                 invented, isinKey);
     }
 
-    @SuppressWarnings("rawtypes")
-    private String lookupByName(String name) {
-        if (marketDataApiClient == null || name == null || name.isBlank()) {
-            return null;
-        }
-        try {
-            String query = HoldingInstrumentClassifier.stripBrokerSeriesSuffix(name.trim());
-            if (query == null || query.isBlank()) {
-                return null;
-            }
-            Map response = marketDataApiClient
-                    .resolveTickersByQueries(List.of(query), List.of("COMPANY_NAME"))
-                    .block();
-            if (response == null || response.isEmpty()) {
-                return null;
-            }
-            Object ticker = response.get(query.toUpperCase(Locale.ROOT));
-            if (ticker == null) {
-                for (Object k : response.keySet()) {
-                    if (k != null && query.equalsIgnoreCase(String.valueOf(k))) {
-                        ticker = response.get(k);
-                        break;
+    private String normalizedNameQuery(String name) {
+        if (name == null || name.isBlank()) return null;
+        String query = HoldingInstrumentClassifier.stripBrokerSeriesSuffix(name.trim());
+        return query == null || query.isBlank() ? null : query;
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Map<String, String> resolveNames(List<String> names) {
+        if (marketDataApiClient == null || names == null || names.isEmpty()) return Map.of();
+        List<String> unique = names.stream().distinct().toList();
+        Map<String, String> resolved = new LinkedHashMap<>();
+        for (int start = 0; start < unique.size(); start += NAME_QUERY_CHUNK_SIZE) {
+            List<String> chunk = unique.subList(start, Math.min(start + NAME_QUERY_CHUNK_SIZE, unique.size()));
+            try {
+                Map response = marketDataApiClient
+                        .resolveTickersByQueries(chunk, List.of("COMPANY_NAME"))
+                        .block(NAME_QUERY_TIMEOUT);
+                if (response == null) continue;
+                for (String query : chunk) {
+                    Object ticker = response.get(query.toUpperCase(Locale.ROOT));
+                    if (ticker == null) {
+                        for (Object key : response.keySet()) {
+                            if (key != null && query.equalsIgnoreCase(String.valueOf(key))) {
+                                ticker = response.get(key);
+                                break;
+                            }
+                        }
+                    }
+                    if (ticker == null) continue;
+                    String symbol = String.valueOf(ticker).trim().toUpperCase(Locale.ROOT);
+                    if (!symbol.isBlank() && !TradingSymbolResolver.looksLikeIsin(symbol)) {
+                        resolved.put(query.toUpperCase(Locale.ROOT), symbol);
                     }
                 }
+            } catch (Exception e) {
+                log.warn("COMPANY_NAME batch lookup failed queryCount={} reason={}", chunk.size(), e.getClass().getSimpleName());
             }
-            if (ticker == null) {
-                return null;
-            }
-            String t = String.valueOf(ticker).trim().toUpperCase(Locale.ROOT);
-            if (t.isBlank() || TradingSymbolResolver.looksLikeIsin(t)) {
-                return null;
-            }
-            return t;
-        } catch (Exception e) {
-            log.warn("COMPANY_NAME lookup failed for {}: {}", name, e.getMessage());
-            return null;
         }
+        return resolved;
     }
 
     /** True when any equity symbol changed after normalization (repair endpoints). */

@@ -29,33 +29,12 @@ public class PortfolioHoldingsMongoService {
 
     @Async("taskExecutor")
     public void cachePortfolioHoldings(PortfolioHoldings holdings, String userId, TimeInterval interval, String portfolioId) {
-        String key = buildKey(userId, interval, portfolioId);
-        try {
-            Query query = new Query(Criteria.where("_id").is(key));
-            Update update = new Update()
-                .set("holdings", holdings)
-                .set("updatedAt", LocalDateTime.now());
-            
-            mongoTemplate.upsert(query, update, "portfolio_holdings_cache");
-            log.debug("Cached calculated portfolio in MongoDB for key: {}", key);
-        } catch (Exception e) {
-            log.error("Error caching portfolio holdings to Mongo for key {}: {}", key, e.getMessage());
-        }
+        // Redis is the calc cache; stop writing duplicate portfolio_holdings_cache docs.
+        log.trace("Skipping Mongo portfolio_holdings_cache write for user={}", userId);
     }
 
     public Optional<PortfolioHoldings> getLatestHoldings(String userId, TimeInterval interval, String portfolioId) {
-        String key = buildKey(userId, interval, portfolioId);
-        try {
-            Query query = new Query(Criteria.where("_id").is(key));
-            MongoCacheDoc doc = mongoTemplate.findOne(query, MongoCacheDoc.class, "portfolio_holdings_cache");
-            
-            if (doc != null && doc.getHoldings() != null) {
-                log.debug("Found portfolio holdings in Mongo cache for key: {}", key);
-                return Optional.of(doc.getHoldings());
-            }
-        } catch (Exception e) {
-            log.error("Error retrieving portfolio holdings from Mongo cache for key {}: {}", key, e.getMessage());
-        }
+        // Intentionally empty: Redis + SoT portfolios are the read path.
         return Optional.empty();
     }
 

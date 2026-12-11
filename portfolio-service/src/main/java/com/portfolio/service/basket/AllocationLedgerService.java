@@ -105,6 +105,27 @@ public class AllocationLedgerService {
         return map;
     }
 
+    public java.util.Map<String, java.util.Map<String, Double>> getActiveAllocationsByPortfolios(
+            java.util.Collection<String> brokerPortfolioIds) {
+        java.util.Map<String, java.util.Map<String, Double>> byPortfolio = new java.util.HashMap<>();
+        if (brokerPortfolioIds == null || brokerPortfolioIds.isEmpty()) {
+            return byPortfolio;
+        }
+        List<AllocationLedgerEntry> entries = ledgerRepository.findByBrokerPortfolioIdInAndStatus(
+                brokerPortfolioIds, AllocationLedgerStatus.ACTIVE);
+        if (entries != null) {
+            for (AllocationLedgerEntry e : entries) {
+                if (e == null || e.getBrokerPortfolioId() == null || e.getIsin() == null || e.getQuantity() == null) {
+                    continue;
+                }
+                byPortfolio
+                        .computeIfAbsent(e.getBrokerPortfolioId(), k -> new java.util.HashMap<>())
+                        .merge(e.getIsin(), e.getQuantity(), Double::sum);
+            }
+        }
+        return byPortfolio;
+    }
+
     public List<AllocationLedgerEntry> getActiveAllocations(String basketId) {
         return ledgerRepository.findByBasketIdAndStatus(basketId, AllocationLedgerStatus.ACTIVE);
     }
