@@ -106,6 +106,14 @@ public class PortfolioDocument extends BaseDocument {
     @Field("portfolioKind")
     private PortfolioKind portfolioKind;
 
+    /**
+     * Identifies closed-only trade history excluded from live portfolio discovery.
+     * Used for import identity, deletion, and reactivation; does not suppress Demo
+     * on Dashboard or Portfolio.
+     */
+    @Field("closedTradeImport")
+    private Boolean closedTradeImport;
+
     /** PR56 nested basket metadata; legacy flat fields below remain for dual-read. */
     @Field("basket")
     private BasketPortfolioDocument basket;

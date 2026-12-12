@@ -91,6 +91,16 @@ public class PortfolioOverviewService {
     private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<PortfolioSummaryV1>> summaryInFlight = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<String, CachedBrokerBooks> brokerBooksL1 = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** A Kafka portfolio update changes both the dropdown and aggregate paint. */
+    public void evictUserCaches(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        brokerBooksL1.remove(userId);
+        String prefix = userId + "|";
+        summaryPaintCache.keySet().removeIf(key -> key.startsWith(prefix));
+    }
+
     private record SummaryPaintCache(PortfolioSummaryV1 value, long expiresAtMs) {
     }
 

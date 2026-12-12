@@ -461,6 +461,8 @@ public class NewUserPortfolioFallbackService {
             owned = Collections.emptyList();
         }
 
+        // Closed trade history belongs to Trade Analysis. Only a broker book
+        // with current holdings replaces Demo on Dashboard and Portfolio.
         if (hasRealBrokerBook(owned)) {
             softHidePersonalDemos(userId, owned);
             demoL1Cache.put(userId, new DemoLifecycleEntry(null, System.currentTimeMillis() + LIST_L1_TTL_MS));
@@ -544,11 +546,27 @@ public class NewUserPortfolioFallbackService {
             if (p == null) {
                 continue;
             }
-            if (PortfolioKind.isRealBrokerBook(p.getPortfolioKind(), p.getBrokerType())) {
+            if (PortfolioKind.isRealBrokerBook(p.getPortfolioKind(), p.getBrokerType())
+                    && hasCurrentHoldings(p)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean hasCurrentHoldings(PortfolioModelV1 portfolio) {
+        return hasPositiveQuantity(portfolio.getEquityModels())
+                || hasPositiveQuantity(portfolio.getMutualFunds())
+                || hasPositiveQuantity(portfolio.getBonds())
+                || hasPositiveQuantity(portfolio.getCommodities())
+                || hasPositiveQuantity(portfolio.getCash())
+                || hasPositiveQuantity(portfolio.getNpsModels());
+    }
+
+    private static boolean hasPositiveQuantity(
+            List<? extends com.am.common.amcommondata.model.asset.AssetModel> assets) {
+        return assets != null && assets.stream().anyMatch(asset -> asset != null
+                && asset.getQuantity() != null && asset.getQuantity() > 0);
     }
 
     private void softHidePersonalDemos(String userId, List<PortfolioModelV1> owned) {

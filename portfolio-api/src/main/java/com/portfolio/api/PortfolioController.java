@@ -557,6 +557,19 @@ public class PortfolioController {
         return ResponseEntity.noContent().build();
     }
 
+    @Hidden
+    @DeleteMapping("/internal/legacy-name")
+    public ResponseEntity<Void> deleteLegacyPortfolioInternal(
+            @RequestParam String name,
+            @RequestParam String ownerId,
+            @RequestHeader(value = "X-Internal-Secret", required = false) String secret) {
+        if (secret == null || internalSecret.isBlank() || !internalSecret.equals(secret)) {
+            return ResponseEntity.status(403).build();
+        }
+        brokerPortfolioDeleteService.deleteOwnedLegacyPortfolio(name, ownerId);
+        return ResponseEntity.noContent().build();
+    }
+
     /**
      * Internal sync endpoint — called by am-trade-management when a portfolio is
      * created or updated in trade.

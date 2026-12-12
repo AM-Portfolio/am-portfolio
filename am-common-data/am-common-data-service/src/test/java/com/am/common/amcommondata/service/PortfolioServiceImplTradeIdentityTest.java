@@ -116,6 +116,75 @@ class PortfolioServiceImplTradeIdentityTest {
         assertEquals("Mirae", captor.getValue().getName());
     }
 
+    @Test
+    void updateTradePortfolio_emptyClosedImportCreatesHiddenHistoryMarker() {
+        UUID id = UUID.fromString("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb");
+        PortfolioModelV1 incoming = emptyTradeBook(id);
+        when(portfolioDocumentRepository.findById(id.toString())).thenReturn(Optional.empty());
+        when(portfolioDocumentRepository.findByOwnerAndBrokerType("user-1", BrokerType.ZERODHA))
+                .thenReturn(List.of());
+
+        stubMapperRoundTrip();
+        portfolioService.updateTradePortfolio(incoming);
+
+        ArgumentCaptor<PortfolioDocument> captor = ArgumentCaptor.forClass(PortfolioDocument.class);
+        verify(portfolioDocumentRepository).save(captor.capture());
+        assertEquals(PortfolioKind.DELETED, captor.getValue().getPortfolioKind());
+        assertEquals(true, captor.getValue().getClosedTradeImport());
+    }
+
+    @Test
+    void updateTradePortfolio_emptyClosedImportHidesExistingEmptyBrokerShell() {
+        UUID id = UUID.fromString("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb");
+        PortfolioDocument existing = brokerDoc(id.toString(), "Zerodha", BrokerType.ZERODHA, null, null);
+        when(portfolioDocumentRepository.findById(id.toString())).thenReturn(Optional.of(existing));
+        stubMapperRoundTrip();
+
+        portfolioService.updateTradePortfolio(emptyTradeBook(id));
+
+        ArgumentCaptor<PortfolioDocument> captor = ArgumentCaptor.forClass(PortfolioDocument.class);
+        verify(portfolioDocumentRepository).save(captor.capture());
+        assertEquals(PortfolioKind.DELETED, captor.getValue().getPortfolioKind());
+        assertEquals(true, captor.getValue().getClosedTradeImport());
+        assertEquals(0.0, captor.getValue().getTotalValue());
+    }
+
+    @Test
+    void updateTradePortfolio_openSnapshotReactivatesPreviouslyHiddenBrokerBook() {
+        UUID id = UUID.fromString("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb");
+        PortfolioDocument hidden = brokerDoc(id.toString(), "Zerodha", BrokerType.ZERODHA, null, null);
+        hidden.setPortfolioKind(PortfolioKind.DELETED);
+        hidden.setClosedTradeImport(true);
+        when(portfolioDocumentRepository.findById(id.toString())).thenReturn(Optional.of(hidden));
+        stubMapperRoundTrip();
+
+        portfolioService.updateTradePortfolio(tradeBook(id, "Zerodha", BrokerType.ZERODHA, null, null));
+
+        ArgumentCaptor<PortfolioDocument> captor = ArgumentCaptor.forClass(PortfolioDocument.class);
+        verify(portfolioDocumentRepository).save(captor.capture());
+        assertEquals(PortfolioKind.BROKER, captor.getValue().getPortfolioKind());
+        assertEquals(false, captor.getValue().getClosedTradeImport());
+        assertEquals(com.am.common.amcommondata.model.enums.DocumentStatus.ACTIVE,
+                captor.getValue().getStatus());
+    }
+
+    @Test
+    void closedOnlyMarkerStopsSuppressingDemoAfterOwnerScopedDelete() {
+        UUID id = UUID.randomUUID();
+        PortfolioDocument marker = brokerDoc(id.toString(), "Zerodha", BrokerType.ZERODHA, null, null);
+        marker.setPortfolioKind(PortfolioKind.DELETED);
+        marker.setClosedTradeImport(true);
+        when(portfolioDocumentRepository.existsByOwnerAndClosedTradeImportTrue("user-1"))
+                .thenReturn(true, false);
+        when(portfolioDocumentRepository.findByOwner("user-1")).thenReturn(List.of(marker));
+        when(portfolioMapper.toPublicId(id.toString())).thenReturn(id);
+
+        assertEquals(true, portfolioService.hasClosedTradeImport("user-1"));
+        assertEquals(true, portfolioService.deleteByOwnerAndPublicId("user-1", id));
+        verify(portfolioDocumentRepository).delete(marker);
+        assertEquals(false, portfolioService.hasClosedTradeImport("user-1"));
+    }
+
     private void stubMapperRoundTrip() {
         when(portfolioMapper.toDocument(any(PortfolioModelV1.class))).thenAnswer(inv -> {
             PortfolioModelV1 model = inv.getArgument(0);
@@ -180,6 +249,18 @@ class PortfolioServiceImplTradeIdentityTest {
                 .currentPrice(120.0)
                 .currentValue(120.0)
                 .build())));
+        return model;
+    }
+
+    private static PortfolioModelV1 emptyTradeBook(UUID id) {
+        PortfolioModelV1 model = new PortfolioModelV1();
+        model.setId(id);
+        model.setName("Zerodha");
+        model.setOwner("user-1");
+        model.setBrokerType(BrokerType.ZERODHA);
+        model.setPortfolioKind(PortfolioKind.BROKER);
+        model.setLastTradeAction("REPLACE_ALL");
+        model.setEquityModels(new ArrayList<>());
         return model;
     }
 

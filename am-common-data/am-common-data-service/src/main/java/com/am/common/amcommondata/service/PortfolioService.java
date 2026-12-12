@@ -9,6 +9,8 @@ import java.util.UUID;
 
 public interface PortfolioService {
     List<PortfolioModelV1> getPortfoliosByUserId(String userId);
+    /** Whether an owner has a closed-only imported trade book, excluded from live holdings. */
+    boolean hasClosedTradeImport(String userId);
     PortfolioModelV1 getPortfolioById(UUID id);
 
     /**
@@ -19,6 +21,11 @@ public interface PortfolioService {
     PortfolioModelV1 findByOwnerAndPublicId(String ownerId, UUID publicId);
 
     boolean deleteByOwnerAndPublicId(String ownerId, UUID publicId);
+
+    java.util.Optional<UUID> deleteLegacyBrokerByOwnerAndName(String ownerId, String name);
+
+    /** Deletes all owner-owned BROKER documents sharing a legacy display-name identity. */
+    List<UUID> deleteLegacyBrokerPortfoliosByOwnerAndName(String ownerId, String name);
 
     void deletePortfolioByIdAndOwner(String id, String owner);
     PortfolioModelV1 createPortfolio(PortfolioModelV1 portfolio);
