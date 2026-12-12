@@ -106,7 +106,11 @@ public class PortfolioDocument extends BaseDocument {
     @Field("portfolioKind")
     private PortfolioKind portfolioKind;
 
-    /** Closed-only trade imports have no live assets but still replace the personal Demo. */
+    /**
+     * Identifies closed-only trade history excluded from live portfolio discovery.
+     * Used for import identity, deletion, and reactivation; does not suppress Demo
+     * on Dashboard or Portfolio.
+     */
     @Field("closedTradeImport")
     private Boolean closedTradeImport;
 
