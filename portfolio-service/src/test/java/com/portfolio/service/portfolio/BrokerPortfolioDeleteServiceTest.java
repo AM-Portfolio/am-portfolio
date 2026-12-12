@@ -6,6 +6,7 @@ import com.portfolio.redis.service.PortfolioHoldingsRedisService;
 import com.portfolio.redis.service.PortfolioIntelligenceRedisService;
 import com.portfolio.redis.service.PortfolioSummaryRedisService;
 import com.portfolio.service.event.PortfolioDeleteNotifier;
+import com.portfolio.service.NewUserPortfolioFallbackService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -38,6 +39,8 @@ class BrokerPortfolioDeleteServiceTest {
     private PortfolioIntelligenceRedisService intelligenceRedisService;
     @Mock
     private PortfolioDeleteNotifier deleteNotifier;
+    @Mock
+    private NewUserPortfolioFallbackService newUserPortfolioFallbackService;
 
     private BrokerPortfolioDeleteService service;
 
@@ -49,7 +52,8 @@ class BrokerPortfolioDeleteServiceTest {
                 summaryRedisService,
                 intelligenceRedisService,
                 deleteNotifier,
-                null);
+                null,
+                newUserPortfolioFallbackService);
     }
 
     @Test
@@ -86,6 +90,33 @@ class BrokerPortfolioDeleteServiceTest {
     }
 
     @Test
+    void legacyNameDeletesTheExactOwnersPublicIdAndNotifies() {
+        UUID id = UUID.randomUUID();
+        String name = "2 sources";
+        String owner = "owner-1";
+        when(portfolioService.deleteLegacyBrokerPortfoliosByOwnerAndName(owner, name)).thenReturn(List.of(id));
+
+        service.deleteOwnedLegacyPortfolio(name, owner);
+
+        verify(holdingsRedisService).evictPortfolioHoldings(owner, id.toString());
+        verify(deleteNotifier).notifyDeleted(owner, id.toString(), name, "PORTFOLIO_HTTP_DELETE");
+        verify(newUserPortfolioFallbackService).evictListCache(owner);
+    }
+
+    @Test
+    void duplicateLegacyNamesDeleteEveryOwnerMatchedBrokerAndNotifyEachId() {
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        when(portfolioService.deleteLegacyBrokerPortfoliosByOwnerAndName("owner-1", "2 sources"))
+                .thenReturn(List.of(first, second));
+
+        service.deleteOwnedLegacyPortfolio("2 sources", "owner-1");
+
+        verify(deleteNotifier).notifyDeleted("owner-1", first.toString(), "2 sources", "PORTFOLIO_HTTP_DELETE");
+        verify(deleteNotifier).notifyDeleted("owner-1", second.toString(), "2 sources", "PORTFOLIO_HTTP_DELETE");
+    }
+
+    @Test
     void deleteOwnedPortfolio_deletesMongoEvictsCachesAndNotifies() {
         UUID portfolioId = UUID.randomUUID();
         String ownerId = "owner-" + UUID.randomUUID();
@@ -108,6 +139,7 @@ class BrokerPortfolioDeleteServiceTest {
         verify(summaryRedisService).evictPortfolioSummary(ownerId, name);
         verify(intelligenceRedisService).evict(portfolioId.toString());
         verify(intelligenceRedisService).evictAggregateForUser(ownerId);
+        verify(newUserPortfolioFallbackService).evictListCache(ownerId);
         verify(deleteNotifier).notifyDeleted(
                 eq(ownerId), eq(portfolioId.toString()), eq(name), eq("PORTFOLIO_HTTP_DELETE"));
     }
@@ -207,6 +239,7 @@ class BrokerPortfolioDeleteServiceTest {
                 holdingsRedisService,
                 summaryRedisService,
                 intelligenceRedisService,
+                null,
                 null,
                 null);
         UUID portfolioId = UUID.randomUUID();

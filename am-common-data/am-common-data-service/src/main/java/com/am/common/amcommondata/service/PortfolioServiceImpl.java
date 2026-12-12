@@ -70,6 +70,12 @@ public class PortfolioServiceImpl implements PortfolioService {
         return collapseBrokerModelsForDisplay(all);
     }
 
+    @Override
+    public boolean hasClosedTradeImport(String userId) {
+        return userId != null && !userId.isBlank()
+                && portfolioDocumentRepository.existsByOwnerAndClosedTradeImportTrue(userId);
+    }
+
     /**
      * One BROKER row per logical identity for API/UI. No Mongo writes.
      */
@@ -236,6 +242,71 @@ public class PortfolioServiceImpl implements PortfolioService {
         return true;
     }
 
+    @Override
+    @Transactional
+    public java.util.Optional<UUID> deleteLegacyBrokerByOwnerAndName(String ownerId, String name) {
+        List<PortfolioDocument> matches = portfolioDocumentRepository.findByOwnerAndName(ownerId, name).stream()
+                .filter(document -> PortfolioKind.isBroker(document.getPortfolioKind())
+                        || Boolean.TRUE.equals(document.getClosedTradeImport()))
+                .toList();
+        if (matches.isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        if (matches.size() != 1) {
+            throw new org.springframework.dao.IncorrectResultSizeDataAccessException(1, matches.size());
+        }
+        PortfolioDocument document = matches.get(0);
+        refuseDemoTemplateWrite(document.getId());
+        UUID publicId = portfolioMapper.toPublicId(document.getId());
+        portfolioDocumentRepository.delete(document);
+        return java.util.Optional.of(publicId);
+    }
+
+    @Override
+    @Transactional
+    public List<UUID> deleteLegacyBrokerPortfoliosByOwnerAndName(String ownerId, String name) {
+        if (ownerId == null || ownerId.isBlank() || name == null || name.isBlank()) {
+            return List.of();
+        }
+        List<PortfolioDocument> matches = portfolioDocumentRepository.findByOwnerAndName(ownerId, name).stream()
+                .filter(document -> PortfolioKind.isBroker(document.getPortfolioKind())
+                        || Boolean.TRUE.equals(document.getClosedTradeImport()))
+                .toList();
+        if (matches.isEmpty()) {
+            return List.of();
+        }
+
+        // A legacy delete event carries only owner + display name. If that name
+        // spans family members, broker types, or demat accounts, the event cannot
+        // safely identify which book was requested. Refuse the ambiguous delete
+        // instead of removing another portfolio.
+        long portfolioScopes = matches.stream()
+                .map(document -> String.join("|",
+                        document.getFamilyMemberId() == null || document.getFamilyMemberId().isBlank()
+                                ? "__PRIMARY__"
+                                : document.getFamilyMemberId().trim(),
+                        document.getBrokerType() == null ? "__UNKNOWN_BROKER__" : document.getBrokerType().name(),
+                        document.getDematBoid() == null || document.getDematBoid().isBlank()
+                                ? "__NO_DEMAT__"
+                                : document.getDematBoid().trim()))
+                .distinct()
+                .count();
+        if (portfolioScopes > 1) {
+            throw new IllegalArgumentException("Portfolio name is ambiguous across portfolio identities");
+        }
+
+        List<UUID> publicIds = matches.stream()
+                .map(PortfolioDocument::getId)
+                .filter(java.util.Objects::nonNull)
+                .map(portfolioMapper::toPublicId)
+                .toList();
+        matches.forEach(document -> {
+            refuseDemoTemplateWrite(document.getId());
+            portfolioDocumentRepository.delete(document);
+        });
+        return publicIds;
+    }
+
     private PortfolioDocument findOwnedDocumentByPublicId(String ownerId, UUID publicId) {
         if (ownerId == null || ownerId.isBlank() || publicId == null) {
             return null;
@@ -274,6 +345,11 @@ public class PortfolioServiceImpl implements PortfolioService {
             doc = resolveExistingTradeIdentityDoc(portfolioModel);
         }
 
+        if (doc == null && PortfolioKind.isPaper(portfolioModel.getPortfolioKind())
+                && isEmptyTradeReplacement(portfolioModel)) {
+            return null;
+        }
+
         PortfolioKind incomingKind = portfolioModel.getPortfolioKind();
         if (doc != null) {
             if (PortfolioKind.isBasket(doc.getPortfolioKind()) || PortfolioKind.isDemo(doc.getPortfolioKind())) {
@@ -286,6 +362,13 @@ public class PortfolioServiceImpl implements PortfolioService {
             }
             if (PortfolioKind.isPaper(incomingKind)) {
                 doc.setPortfolioKind(PortfolioKind.PAPER);
+            } else if (PortfolioKind.isDeleted(doc.getPortfolioKind())
+                    && Boolean.TRUE.equals(doc.getClosedTradeImport())
+                    && !isEmptyTradeReplacement(portfolioModel)) {
+                // A later open-position snapshot can reactivate the same broker
+                // identity after an earlier closed-only snapshot hid its shell.
+                doc.setPortfolioKind(PortfolioKind.BROKER);
+                doc.setStatus(com.am.common.amcommondata.model.enums.DocumentStatus.ACTIVE);
             }
         } else {
             // Create new portfolio
@@ -295,6 +378,8 @@ public class PortfolioServiceImpl implements PortfolioService {
             }
             doc.setOwner(owner);
             doc.setBrokerType(brokerType);
+            doc.setFamilyMemberId(portfolioModel.getFamilyMemberId());
+            doc.setDematBoid(portfolioModel.getDematBoid());
             doc.setPortfolioKind(PortfolioKind.isPaper(incomingKind) ? PortfolioKind.PAPER : PortfolioKind.BROKER);
             doc.setName(portfolioModel.getName() != null && !portfolioModel.getName().equals(portfolioModel.getId() != null ? portfolioModel.getId().toString() : "") ? portfolioModel.getName() : (brokerType != null ? brokerType.getCode() : "Other"));
             doc.setStatus(com.am.common.amcommondata.model.enums.DocumentStatus.ACTIVE);
@@ -309,12 +394,46 @@ public class PortfolioServiceImpl implements PortfolioService {
         // Apply trade delta
         applyTradeEquityDelta(doc, portfolioModel);
 
+        if (!PortfolioKind.isPaper(incomingKind)
+                && isEmptyTradeReplacement(portfolioModel) && hasNoCurrentAssets(doc)) {
+            // Keep the broker identity out of current-portfolio discovery. Trade
+            // Management remains the source of truth for closed trade history.
+            doc.setPortfolioKind(PortfolioKind.DELETED);
+            doc.setClosedTradeImport(true);
+        } else if (!isEmptyTradeReplacement(portfolioModel)) {
+            doc.setClosedTradeImport(false);
+        }
+
         // Update audit timestamp
         if (doc.getAudit() != null) {
             doc.getAudit().setUpdatedAt(java.time.LocalDateTime.now());
         }
 
         return portfolioMapper.toModel(portfolioDocumentRepository.save(doc));
+    }
+
+    private static boolean isEmptyTradeReplacement(PortfolioModelV1 model) {
+        return model != null
+                && "REPLACE_ALL".equalsIgnoreCase(model.getLastTradeAction())
+                && isEmpty(model.getEquityModels())
+                && isEmpty(model.getMutualFunds())
+                && isEmpty(model.getBonds())
+                && isEmpty(model.getCommodities())
+                && isEmpty(model.getCash())
+                && isEmpty(model.getNpsModels());
+    }
+
+    private static boolean isEmpty(List<?> values) {
+        return values == null || values.isEmpty();
+    }
+
+    private static boolean hasNoCurrentAssets(PortfolioDocument doc) {
+        return isEmpty(doc.getEquities())
+                && isEmpty(doc.getMutualFunds())
+                && isEmpty(doc.getBonds())
+                && isEmpty(doc.getCommodities())
+                && isEmpty(doc.getCash())
+                && isEmpty(doc.getNpsModels());
     }
 
     /**
@@ -358,7 +477,8 @@ public class PortfolioServiceImpl implements PortfolioService {
         }
 
         List<PortfolioDocument> brokerDocs = existingDocs == null ? List.of() : existingDocs.stream()
-                .filter(d -> d != null && PortfolioKind.isBroker(d.getPortfolioKind()))
+                .filter(d -> d != null && (PortfolioKind.isBroker(d.getPortfolioKind())
+                        || Boolean.TRUE.equals(d.getClosedTradeImport())))
                 .filter(d -> java.util.Objects.equals(blankToNull(d.getFamilyMemberId()), targetFamilyId))
                 .collect(Collectors.toList());
         if (brokerType == BrokerType.CAS_DEMAT) {
@@ -403,10 +523,6 @@ public class PortfolioServiceImpl implements PortfolioService {
 
         if ("REPLACE_ALL".equalsIgnoreCase(tradeAction)) {
             existingEquities = incomingEquities != null ? new java.util.ArrayList<>(incomingEquities) : new java.util.ArrayList<>();
-            existing.setMutualFunds(copyAssetList(incomingDoc.getMutualFunds()));
-            existing.setBonds(copyAssetList(incomingDoc.getBonds()));
-            existing.setCommodities(copyAssetList(incomingDoc.getCommodities()));
-            existing.setCash(copyAssetList(incomingDoc.getCash()));
             if (portfolioModel.getName() != null && !portfolioModel.getName().isBlank()) {
                 existing.setName(portfolioModel.getName());
             }

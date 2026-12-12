@@ -1,32 +1,4 @@
-# Multi-stage build for Portfolio Service (Unified Monorepo)
-# Stage 1: Build with Maven
-ARG BASE_REGISTRY=""
-FROM maven:3.9.6-eclipse-temurin-21 AS build
-
-# Build arguments for GitHub authentication
-ARG GITHUB_PACKAGES_USERNAME
-ARG GITHUB_PACKAGES_TOKEN
-
-WORKDIR /build
-
-# Copy settings.xml to Maven config directory
-COPY settings.xml /root/.m2/settings.xml
-
-# Copy the entire project for unified build
-# CACHE_BUST=2026-12-01-eod-fallback-scheduler-v3
-COPY . .
-
-# Build everything in one go.
-# Secrets are preferred so the package token is not printed as a build-arg.
-# ARG remains the fallback for CI that still passes --build-arg.
-RUN --mount=type=cache,target=/root/.m2 \
-    --mount=type=secret,id=github_token,required=false \
-    --mount=type=secret,id=github_actor,required=false \
-    GITHUB_ACTOR="$(if [ -f /run/secrets/github_actor ]; then cat /run/secrets/github_actor; else printf '%s' "$GITHUB_PACKAGES_USERNAME"; fi)" \
-    GITHUB_TOKEN="$(if [ -f /run/secrets/github_token ]; then cat /run/secrets/github_token; else printf '%s' "$GITHUB_PACKAGES_TOKEN"; fi)" \
-    mvn clean package -DskipTests -B -s settings.xml -U
-
-# Stage 2: Runtime with JRE 21
+# The CI workflow compiles the application before building the runtime image.
 FROM eclipse-temurin:21-jdk-jammy
 
 WORKDIR /app
@@ -47,7 +19,7 @@ RUN apt-get update && \
     ln -sf /usr/share/zoneinfo/Asia/Kolkata /etc/localtime
 
 # Copy the built JAR from build stage and set correct ownership
-COPY --from=build --chown=spring:spring /build/portfolio-app/target/*.jar app.jar
+COPY --chown=spring:spring portfolio-app/target/*.jar app.jar
 
 # Drop to non-root — matches K8s securityContext runAsUser: 1001
 USER 1001:1001

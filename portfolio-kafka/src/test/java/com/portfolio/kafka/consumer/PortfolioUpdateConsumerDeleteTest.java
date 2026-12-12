@@ -17,6 +17,7 @@ import com.portfolio.service.portfolio.PortfolioHoldingsService;
 import com.portfolio.service.portfolio.PortfolioIntradayService;
 import com.portfolio.service.resolver.PortfolioEquitySymbolNormalizer;
 import com.portfolio.service.scheduler.PortfolioHistoryJobService;
+import com.portfolio.service.portfolio.BrokerPortfolioDeleteService;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -44,7 +45,9 @@ class PortfolioUpdateConsumerDeleteTest {
 
     @Mock private PortfolioService portfolioService;
     @Mock private PortfolioEventPublisher portfolioEventPublisher;
+    @Mock private BrokerPortfolioDeleteService brokerPortfolioDeleteService;
     @Mock private PortfolioHoldingsRedisService holdingsRedisService;
+    @Mock private com.portfolio.redis.service.PortfolioImportProgressRedisService portfolioImportProgressRedisService;
     @Mock private PortfolioSummaryRedisService summaryRedisService;
     @Mock private com.portfolio.redis.service.PortfolioHeatmapRedisService heatmapRedisService;
     @Mock private ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
@@ -77,7 +80,9 @@ class PortfolioUpdateConsumerDeleteTest {
                 new PortfolioMapperv1(Optional.empty()),
                 portfolioService,
                 portfolioEventPublisher,
+                brokerPortfolioDeleteService,
                 holdingsRedisService,
+                portfolioImportProgressRedisService,
                 summaryRedisService,
                 heatmapRedisService,
                 activeMarketSymbolPublisher,
@@ -98,7 +103,7 @@ class PortfolioUpdateConsumerDeleteTest {
     }
 
     @Test
-    void tradeSyncDelete_withUuid_deletesMongoEvictsAndPublishesOutboundDelete() throws Exception {
+    void tradeSyncDelete_withUuid_usesOwnerCheckedDeleteService() throws Exception {
         UUID portfolioUuid = UUID.randomUUID();
         String owner = "owner-" + UUID.randomUUID();
         String name = "Book-" + UUID.randomUUID().toString().substring(0, 8);
@@ -124,13 +129,7 @@ class PortfolioUpdateConsumerDeleteTest {
 
         newConsumer().consume(record, acknowledgment);
 
-        verify(portfolioService).deletePortfolioByIdAndOwner(portfolioUuid.toString(), owner);
-        verify(holdingsRedisService).evictPortfolioHoldings(owner, portfolioUuid.toString());
-        verify(summaryRedisService).evictPortfolioSummary(owner, portfolioUuid.toString());
-        verify(holdingsRedisService).evictPortfolioHoldings(owner, name);
-        verify(intelligenceRedisService).evict(portfolioUuid.toString());
-        verify(portfolioEventPublisher).publishPortfolioDelete(
-                eq(owner), eq(portfolioUuid.toString()), eq(name), eq("am-trade-management"));
+        verify(brokerPortfolioDeleteService).deleteOwnedPortfolio(portfolioUuid.toString(), owner);
         verify(acknowledgment).acknowledge();
         verify(equitySymbolNormalizer, never()).normalizePortfolio(any());
     }
@@ -154,13 +153,13 @@ class PortfolioUpdateConsumerDeleteTest {
         newConsumer().consume(
                 new ConsumerRecord<>("am-portfolio", 0, 1L, "k", json), acknowledgment);
 
-        verify(portfolioService, never()).deletePortfolioByIdAndOwner(anyString(), anyString());
-        verify(portfolioEventPublisher, never()).publishPortfolioDelete(any(), any(), any(), any());
+        verify(brokerPortfolioDeleteService, never()).deleteOwnedPortfolio(anyString(), anyString());
+        verify(brokerPortfolioDeleteService, never()).deleteOwnedLegacyPortfolio(anyString(), anyString());
         verify(acknowledgment).acknowledge();
     }
 
     @Test
-    void tradeSyncDelete_nameOnly_deletesByName_skipsOutboundPublish() throws Exception {
+    void tradeSyncDelete_nameOnly_usesOwnerCheckedLegacyDeleteAndFanout() throws Exception {
         String owner = "owner-" + UUID.randomUUID();
         String name = "LegacyName-" + UUID.randomUUID().toString().substring(0, 8);
         String json = """
@@ -180,16 +179,12 @@ class PortfolioUpdateConsumerDeleteTest {
         newConsumer().consume(
                 new ConsumerRecord<>("am-portfolio", 0, 2L, name, json), acknowledgment);
 
-        verify(portfolioService).deletePortfolioByIdAndOwner(name, owner);
-        verify(holdingsRedisService).evictPortfolioHoldings(owner, name);
-        verify(summaryRedisService).evictPortfolioSummary(owner, name);
-        verify(intelligenceRedisService, never()).evict(anyString());
-        verify(portfolioEventPublisher, never()).publishPortfolioDelete(any(), any(), any(), any());
+        verify(brokerPortfolioDeleteService).deleteOwnedLegacyPortfolio(name, owner);
         verify(acknowledgment).acknowledge();
     }
 
     @Test
-    void tradeSyncDelete_invalidId_fallsBackToName_skipsOutbound() throws Exception {
+    void tradeSyncDelete_invalidId_fallsBackToOwnerCheckedLegacyDelete() throws Exception {
         String owner = "owner-" + UUID.randomUUID();
         String name = "Book-" + UUID.randomUUID().toString().substring(0, 8);
         String json = """
@@ -209,8 +204,7 @@ class PortfolioUpdateConsumerDeleteTest {
         newConsumer().consume(
                 new ConsumerRecord<>("am-portfolio", 0, 3L, "k", json), acknowledgment);
 
-        verify(portfolioService).deletePortfolioByIdAndOwner(name, owner);
-        verify(portfolioEventPublisher, never()).publishPortfolioDelete(any(), any(), any(), any());
+        verify(brokerPortfolioDeleteService).deleteOwnedLegacyPortfolio(name, owner);
         verify(acknowledgment).acknowledge();
     }
 
@@ -236,11 +230,7 @@ class PortfolioUpdateConsumerDeleteTest {
         newConsumer().consume(
                 new ConsumerRecord<>("am-portfolio", 0, 4L, id, json), acknowledgment);
 
-        verify(portfolioService).deletePortfolioByIdAndOwner(id, owner);
-        org.mockito.Mockito.verify(holdingsRedisService, org.mockito.Mockito.times(1))
-                .evictPortfolioHoldings(eq(owner), eq(id));
-        verify(portfolioEventPublisher).publishPortfolioDelete(
-                eq(owner), eq(id), eq(id), eq("am-trade-management"));
+        verify(brokerPortfolioDeleteService).deleteOwnedPortfolio(id, owner);
         verify(acknowledgment).acknowledge();
     }
 
@@ -264,8 +254,8 @@ class PortfolioUpdateConsumerDeleteTest {
         newConsumer().consume(
                 new ConsumerRecord<>("am-portfolio", 0, 5L, "k", json), acknowledgment);
 
-        verify(portfolioService, never()).deletePortfolioByIdAndOwner(anyString(), anyString());
-        verify(portfolioEventPublisher, never()).publishPortfolioDelete(any(), any(), any(), any());
+        verify(brokerPortfolioDeleteService, never()).deleteOwnedPortfolio(anyString(), anyString());
+        verify(brokerPortfolioDeleteService, never()).deleteOwnedLegacyPortfolio(anyString(), anyString());
         verify(acknowledgment).acknowledge();
     }
 }

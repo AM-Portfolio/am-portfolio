@@ -42,6 +42,8 @@ public class BrokerPortfolioDeleteService {
     private final PortfolioDeleteNotifier deleteNotifier;
     @Nullable
     private final com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService;
+    @Nullable
+    private final com.portfolio.service.NewUserPortfolioFallbackService newUserPortfolioFallbackService;
 
     public BrokerPortfolioDeleteService(
             PortfolioService portfolioService,
@@ -49,13 +51,15 @@ public class BrokerPortfolioDeleteService {
             @Autowired(required = false) PortfolioSummaryRedisService summaryRedisService,
             @Autowired(required = false) PortfolioIntelligenceRedisService intelligenceRedisService,
             @Autowired(required = false) PortfolioDeleteNotifier deleteNotifier,
-            @Autowired(required = false) com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService) {
+            @Autowired(required = false) com.portfolio.service.cache.PortfolioCacheInvalidationService cacheInvalidationService,
+            @Autowired(required = false) com.portfolio.service.NewUserPortfolioFallbackService newUserPortfolioFallbackService) {
         this.portfolioService = portfolioService;
         this.holdingsRedisService = holdingsRedisService;
         this.summaryRedisService = summaryRedisService;
         this.intelligenceRedisService = intelligenceRedisService;
         this.deleteNotifier = deleteNotifier;
         this.cacheInvalidationService = cacheInvalidationService;
+        this.newUserPortfolioFallbackService = newUserPortfolioFallbackService;
     }
 
     /**
@@ -95,6 +99,10 @@ public class BrokerPortfolioDeleteService {
      * Ownership + broker-kind check used by internal verify and before delete.
      */
     public void assertOwnedBrokerPortfolio(String portfolioId, String ownerId) {
+        requireOwnedBrokerPortfolio(portfolioId, ownerId);
+    }
+
+    private PortfolioModelV1 requireOwnedBrokerPortfolio(String portfolioId, String ownerId) {
         if (ownerId == null || ownerId.isBlank()) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Missing user");
         }
@@ -117,6 +125,7 @@ public class BrokerPortfolioDeleteService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                     "Basket portfolios cannot be deleted via broker delete");
         }
+        return portfolio;
     }
 
     /**
@@ -124,19 +133,23 @@ public class BrokerPortfolioDeleteService {
      * @param ownerId     authenticated user id
      */
     public void deleteOwnedPortfolio(String portfolioId, String ownerId) {
-        assertOwnedBrokerPortfolio(portfolioId, ownerId);
+        PortfolioModelV1 portfolio = requireOwnedBrokerPortfolio(portfolioId, ownerId);
         final UUID id = UUID.fromString(portfolioId);
-        PortfolioModelV1 portfolio = resolveOwnedPortfolio(id, ownerId);
-        if (portfolio == null) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Portfolio not found");
-        }
-
-        String name = portfolio.getName();
-        String idStr = id.toString();
-        String familyMemberId = portfolio.getFamilyMemberId();
 
         if (!portfolioService.deleteByOwnerAndPublicId(ownerId, id)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Portfolio changed before deletion");
+        }
+
+        finishBrokerDeletion(ownerId, id.toString(), portfolio.getName(), portfolio.getFamilyMemberId());
+    }
+
+    private void finishBrokerDeletion(String ownerId, String idStr, String name, String familyMemberId) {
+        // The portfolio list and Demo eligibility are cached in-process for 30s.
+        // A deletion must clear both before the next list read, otherwise the
+        // deleted broker card can linger and Demo remains hidden after the last
+        // real broker is removed.
+        if (newUserPortfolioFallbackService != null) {
+            newUserPortfolioFallbackService.evictListCache(ownerId);
         }
 
         // Phase 2.2 Sprint 1: Use centralized cache invalidation if available
@@ -169,6 +182,32 @@ public class BrokerPortfolioDeleteService {
 
         log.info("Broker portfolio deleted portfolioId={} ownerId={} name={} (complete eviction={})",
                 idStr, ownerId, name, cacheInvalidationService != null);
+    }
+
+    public void deleteOwnedLegacyPortfolio(String name, String ownerId) {
+        if (ownerId == null || ownerId.isBlank() || name == null || name.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Portfolio name and owner are required");
+        }
+        try {
+            List<UUID> deletedIds = portfolioService.deleteLegacyBrokerPortfoliosByOwnerAndName(ownerId, name);
+            if (deletedIds.isEmpty()) {
+                // A retry after a partially completed delete can find no Mongo
+                // rows but still needs to clear cached list/Demo eligibility.
+                if (newUserPortfolioFallbackService != null) {
+                    newUserPortfolioFallbackService.evictListCache(ownerId);
+                }
+                log.info("No owner-owned broker portfolio found for legacy name delete");
+            } else {
+                for (UUID id : deletedIds) {
+                    finishBrokerDeletion(ownerId, id.toString(), name, null);
+                }
+            }
+        } catch (org.springframework.dao.IncorrectResultSizeDataAccessException e) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Unable to safely resolve legacy portfolio name", e);
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Portfolio name matches multiple portfolio identities; delete by portfolio ID", e);
+        }
     }
 
     /**

@@ -14,6 +14,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
 
 @ExtendWith(MockitoExtension.class)
 class PortfolioEquitySymbolNormalizerBrokerNameTest {
@@ -24,8 +25,6 @@ class PortfolioEquitySymbolNormalizerBrokerNameTest {
     @Test
     void replacesIsinWithBrokerEtfTickerFromName() {
         when(marketDataApiClient.resolveTickersByIsins(anyList())).thenReturn(Mono.just(Map.of()));
-        when(marketDataApiClient.resolveTickersByQueries(anyList(), anyList())).thenReturn(Mono.just(Map.of()));
-
         PortfolioEquitySymbolNormalizer normalizer =
                 new PortfolioEquitySymbolNormalizer(new MongoTradingSymbolResolver(marketDataApiClient), marketDataApiClient);
 
@@ -44,7 +43,6 @@ class PortfolioEquitySymbolNormalizerBrokerNameTest {
     void forcesIsinBookKeyWhenPoisonedRecltdOnSchemeMf() {
         when(marketDataApiClient.resolveTickersByIsins(anyList()))
                 .thenReturn(Mono.just(Map.of("INF194KB1AL4", "RECLTD")));
-        when(marketDataApiClient.resolveTickersByQueries(anyList(), anyList())).thenReturn(Mono.just(Map.of()));
 
         PortfolioEquitySymbolNormalizer normalizer =
                 new PortfolioEquitySymbolNormalizer(new MongoTradingSymbolResolver(marketDataApiClient), marketDataApiClient);
@@ -79,5 +77,31 @@ class PortfolioEquitySymbolNormalizerBrokerNameTest {
 
         assertEquals("JIOPLATFORMS", jio.getSymbol());
         assertEquals("INE0BJQ01010", jio.getIsin());
+    }
+
+    @Test
+    void resolvesAllMissingIsinNamesInOneDeduplicatedBatch() {
+        when(marketDataApiClient.resolveTickersByIsins(anyList())).thenReturn(Mono.just(Map.of()));
+        when(marketDataApiClient.resolveTickersByQueries(anyList(), anyList()))
+                .thenReturn(Mono.just(Map.of("RELIANCE INDUSTRIES LIMITED", "RELIANCE")));
+
+        PortfolioEquitySymbolNormalizer normalizer = new PortfolioEquitySymbolNormalizer(
+                new MongoTradingSymbolResolver(marketDataApiClient), marketDataApiClient);
+        EquityModel first = equity("INE002A01018", "RELIANCE INDUSTRIES LIMITED");
+        EquityModel second = equity("INE002A01018", "RELIANCE INDUSTRIES LIMITED");
+
+        normalizer.normalizeEquities(List.of(first, second));
+
+        assertEquals("RELIANCE", first.getSymbol());
+        assertEquals("RELIANCE", second.getSymbol());
+        verify(marketDataApiClient).resolveTickersByQueries(anyList(), anyList());
+    }
+
+    private static EquityModel equity(String isin, String name) {
+        EquityModel equity = new EquityModel();
+        equity.setIsin(isin);
+        equity.setSymbol(isin);
+        equity.setName(name);
+        return equity;
     }
 }

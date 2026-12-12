@@ -14,6 +14,8 @@ import com.am.common.amcommondata.repository.base.BaseRepository;
 @Repository
 public interface PortfolioDocumentRepository extends BaseRepository<PortfolioDocument> {
     List<PortfolioDocument> findByOwner(String owner);
+    boolean existsByOwnerAndClosedTradeImportTrue(String owner);
+    List<PortfolioDocument> findByOwnerAndName(String owner, String name);
     Optional<PortfolioDocument> findById(String id);
     List<PortfolioDocument> findByOwnerAndBrokerType(String owner, com.am.common.amcommondata.model.enums.BrokerType brokerType);
 

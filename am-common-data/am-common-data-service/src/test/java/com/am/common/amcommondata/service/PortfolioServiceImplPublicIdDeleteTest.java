@@ -2,6 +2,7 @@ package com.am.common.amcommondata.service;
 
 import com.am.common.amcommondata.document.portfolio.PortfolioDocument;
 import com.am.common.amcommondata.mapper.PortfolioMapper;
+import com.am.common.amcommondata.model.enums.PortfolioKind;
 import com.am.common.amcommondata.repository.ledger.AllocationLedgerRepository;
 import com.am.common.amcommondata.repository.portfolio.PortfolioDocumentRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,6 +34,24 @@ class PortfolioServiceImplPublicIdDeleteTest {
     void setUp() {
         portfolioService = new PortfolioServiceImpl(
                 portfolioDocumentRepository, portfolioMapper, allocationLedgerRepository);
+    }
+
+    @Test
+    void legacyNameDeleteRemovesTheBrokerDocumentAndLeavesTheBasket() {
+        String owner = "user-1";
+        String name = "2 sources";
+        String documentId = "507f1f77bcf86cd799439011";
+        PortfolioDocument broker = PortfolioDocument.builder()
+                .id(documentId).owner(owner).name(name).portfolioKind(PortfolioKind.BROKER).build();
+        PortfolioDocument basket = PortfolioDocument.builder()
+                .id("507f1f77bcf86cd799439012").owner(owner).name(name).portfolioKind(PortfolioKind.BASKET).build();
+        when(portfolioDocumentRepository.findByOwnerAndName(owner, name)).thenReturn(List.of(broker, basket));
+
+        UUID actual = portfolioService.deleteLegacyBrokerByOwnerAndName(owner, name).orElseThrow();
+
+        org.junit.jupiter.api.Assertions.assertEquals(portfolioMapper.toPublicId(documentId), actual);
+        verify(portfolioDocumentRepository).delete(broker);
+        verify(portfolioDocumentRepository, never()).delete(basket);
     }
 
     @Test

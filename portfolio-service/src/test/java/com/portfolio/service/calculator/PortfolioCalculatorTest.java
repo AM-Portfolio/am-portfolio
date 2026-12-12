@@ -540,4 +540,18 @@ class PortfolioCalculatorTest {
         assertTrue(PortfolioCalculator.aggregateCostBasisComplete(
                 List.of(bookA, bookB), List.of(a, b)));
     }
+
+    @Test
+    void calculateSummary_prefersCurrentLtpTimesQuantityOverStaleCurrentValue() {
+        EquityHoldings h = new EquityHoldings();
+        h.setSymbol("INFY");
+        h.setQuantity(10.0);
+        h.setCurrentPrice(1500.0);
+        h.setCurrentValue(12000.0); // stale stored value
+        h.setInvestmentCost(10000.0);
+
+        PortfolioSummaryV1 summary = portfolioCalculator.calculateSummary(List.of(h), 10000.0);
+        assertEquals(15000.0, summary.getCurrentValue(), 0.01);
+        assertEquals(5000.0, summary.getTotalGainLoss(), 0.01);
+    }
 }

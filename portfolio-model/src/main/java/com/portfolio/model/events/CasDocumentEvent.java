@@ -45,4 +45,8 @@ public class CasDocumentEvent {
     private String holderEmail;
     /** Indian PAN from CDSL cover when parsed. */
     private String holderPan;
+    /** Correlates this metadata envelope with its portfolio fan-out. */
+    private String importId;
+    private Integer importExpectedPortfolioCount;
+    private Boolean importRequiresCasDocument;
 }
