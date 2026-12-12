@@ -461,7 +461,9 @@ public class NewUserPortfolioFallbackService {
             owned = Collections.emptyList();
         }
 
-        if (hasRealBrokerBook(owned) || portfolioService.hasClosedTradeImport(userId)) {
+        // Closed trade history belongs to Trade Analysis. Only a broker book
+        // with current holdings replaces Demo on Dashboard and Portfolio.
+        if (hasRealBrokerBook(owned)) {
             softHidePersonalDemos(userId, owned);
             demoL1Cache.put(userId, new DemoLifecycleEntry(null, System.currentTimeMillis() + LIST_L1_TTL_MS));
             return null;
