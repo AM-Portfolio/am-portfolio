@@ -523,6 +523,7 @@ public class PortfolioUpdateConsumerService {
         }
         PortfolioModelV1 saved = portfolioService.updateTradePortfolio(portfolioModel);
         if (saved != null && saved.getOwner() != null) {
+            AccountsHubService.invalidateXirrCache(saved.getOwner());
             portfolioHoldingsService.evictPaintCacheForUser(saved.getOwner());
             if (portfolioOverviewService != null) {
                 portfolioOverviewService.evictUserCaches(saved.getOwner());

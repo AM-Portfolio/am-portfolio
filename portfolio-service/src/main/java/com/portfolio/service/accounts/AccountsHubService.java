@@ -215,10 +215,15 @@ public class AccountsHubService {
         // Batch resolve all portfolio sticky NAVs in one Redis multiGet call.
         Map<String, Double> resolvedNavs = bookNavResolver.resolveAll(portfolios);
 
+        boolean primaryHasNonCdsl = portfolios.stream()
+                .filter(p -> p != null && (p.getFamilyMemberId() == null || p.getFamilyMemberId().isBlank()))
+                .filter(p -> PortfolioKind.isRealBrokerBook(p.getPortfolioKind(), p.getBrokerType()))
+                .anyMatch(p -> !isCdslAggregator(p));
+
         List<AccountsPortfolioRow> rows = new ArrayList<>();
         List<PortfolioModelV1> xirrBooks = new ArrayList<>();
         for (PortfolioModelV1 p : portfolios) {
-            if (p == null || isCdslAggregator(p)) {
+            if (p == null || (primaryHasNonCdsl && isCdslAggregator(p))) {
                 continue;
             }
             if (isOrphanFamilyTag(p.getFamilyMemberId(), activeFamilyIds)) {
@@ -231,6 +236,7 @@ public class AccountsHubService {
                 xirrBooks.add(p);
             }
         }
+        enrichMissingAccountValues(demat, rows);
         LocalDate casAsOf = cas != null
                 ? (cas.getAsOfDate() != null
                         ? cas.getAsOfDate()
@@ -309,6 +315,44 @@ public class AccountsHubService {
                 .cas(cas)
                 .familyMembers(familySummaries)
                 .build();
+    }
+
+    /**
+     * Enrich response-copy directory rows whose balance is zero or missing from an
+     * unambiguously matched book in the same persona. Never mutates stored CAS docs.
+     */
+    static void enrichMissingAccountValues(List<DematAccountModel> accounts, List<AccountsPortfolioRow> books) {
+        if (accounts == null || books == null || accounts.isEmpty() || books.isEmpty()) {
+            return;
+        }
+        for (DematAccountModel account : accounts) {
+            if (account == null || (account.getHoldingValue() != null && account.getHoldingValue() > 0.0)) {
+                continue;
+            }
+            List<AccountsPortfolioRow> matches = books.stream()
+                    .filter(book -> matchesAccountValue(account, book))
+                    .toList();
+            if (matches.size() != 1) {
+                continue;
+            }
+            AccountsPortfolioRow book = matches.get(0);
+            long accountCount = accounts.stream()
+                    .filter(candidate -> matchesAccountValue(candidate, book))
+                    .count();
+            if (accountCount == 1 && book.getCurrent() != null
+                    && Double.isFinite(book.getCurrent()) && book.getCurrent() > 0) {
+                account.setHoldingValue(book.getCurrent());
+            }
+        }
+    }
+
+    private static boolean matchesAccountValue(DematAccountModel account, AccountsPortfolioRow book) {
+        if (account == null || book == null || isPaperLike(book) || isNpsRow(book) || isMfBook(book)
+                || "mf".equalsIgnoreCase(nullToEmpty(account.getAccountType()))
+                || !Objects.equals(blankToNull(account.getFamilyMemberId()), blankToNull(book.getFamilyMemberId()))) {
+            return false;
+        }
+        return directoryMatchesBook(account, book);
     }
 
     private record XirrBundle(
@@ -546,6 +590,10 @@ public class AccountsHubService {
         if (a == null || r == null) {
             return false;
         }
+        String linkedId = blankToNull(a.getPortfolioId());
+        if (linkedId != null) {
+            return linkedId.equals(blankToNull(r.getPortfolioId()));
+        }
         boolean mfDir = "mf".equalsIgnoreCase(nullToEmpty(a.getAccountType()));
         if (isMfBook(r)) {
             return mfDir;
@@ -553,13 +601,16 @@ public class AccountsHubService {
         if (mfDir) {
             return false;
         }
+        String bookBoid = blankToNull(r.getDematBoid());
+        String dirBoid = blankToNull(a.getBoid());
+        if (dirBoid == null) {
+            dirBoid = blankToNull(a.getAccountNo());
+        }
+        if (bookBoid != null && dirBoid != null) {
+            return bookBoid.equalsIgnoreCase(dirBoid);
+        }
         String broker = nullToEmpty(r.getBrokerType()).trim().toUpperCase(Locale.ROOT);
         if ("CAS_DEMAT".equals(broker)) {
-            String bookBoid = blankToNull(r.getDematBoid());
-            String dirBoid = blankToNull(a.getBoid());
-            if (bookBoid != null && bookBoid.equalsIgnoreCase(dirBoid)) {
-                return true;
-            }
             String bookName = nullToEmpty(r.getDisplayName()).trim();
             String shortDp = shortDpLabel(a.getDpName());
             return !bookName.isEmpty() && bookName.equalsIgnoreCase(shortDp);

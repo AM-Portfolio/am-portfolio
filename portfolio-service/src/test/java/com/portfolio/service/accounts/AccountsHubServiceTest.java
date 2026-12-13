@@ -539,4 +539,93 @@ class AccountsHubServiceTest {
         assertNull(row.getFamilyMemberId());
         assertEquals(5000.0, row.getCurrent(), 0.01);
     }
+
+    @Test
+    void hubForUser_keepsPrimaryCdslBookWhenNoNonCdslBooksExist() {
+        AccountsHubService.invalidateXirrCache("u1");
+        when(casImportService.accountsForOwnerAllPersonas("u1")).thenReturn(List.of());
+        when(casImportService.latestMeta("u1")).thenReturn(Optional.empty());
+        when(npsImportService.listMetasForOwner("u1")).thenReturn(List.of());
+        when(familyMemberService.listForOwner("u1")).thenReturn(List.of());
+        when(portfolioService.getPortfoliosByUserId("u1")).thenReturn(List.of(
+                PortfolioModelV1.builder()
+                        .id(UUID.randomUUID())
+                        .name("CDSL CAS")
+                        .brokerType(BrokerType.CDSL)
+                        .totalValue(25000.0)
+                        .assetCount(3)
+                        .build()));
+
+        AccountsHubModel hub = accountsHubService.hubForUser("u1");
+        assertEquals(1, hub.getPortfolios().size());
+        assertEquals(25000.0, hub.getStats().getPrimaryTotalValue(), 0.01);
+    }
+
+    @Test
+    void hubForUser_enrichesZeroDirectoryValueFromUnambiguousBookWithoutDoubleCounting() {
+        AccountsHubService.invalidateXirrCache("u1");
+        String linkedId = UUID.randomUUID().toString();
+        when(casImportService.accountsForOwnerAllPersonas("u1")).thenReturn(List.of(
+                DematAccountModel.builder()
+                        .accountNo("1208180177660150")
+                        .accountType("demat")
+                        .boid("1208180177660150")
+                        .dpName("UPSTOX SECURITIES PRIVATE LIMITED")
+                        .mappedBroker("UPSTOX")
+                        .holdingValue(0.0)
+                        .build(),
+                DematAccountModel.builder()
+                        .accountNo("1209290020946840")
+                        .accountType("demat")
+                        .boid("1209290020946840")
+                        .dpName("MIRAE ASSET CAPITAL MARKETS")
+                        .portfolioId(linkedId)
+                        .holdingValue(0.0)
+                        .build(),
+                DematAccountModel.builder()
+                        .accountNo("1201090049792929")
+                        .accountType("demat")
+                        .boid("1201090049792929")
+                        .dpName("MOTILAL OSWAL")
+                        .holdingValue(0.0)
+                        .build(),
+                DematAccountModel.builder()
+                        .accountNo("1208160172496619")
+                        .accountType("demat")
+                        .boid("1208160172496619")
+                        .mappedBroker("UPSTOX")
+                        .familyMemberId("fm1")
+                        .holdingValue(0.0)
+                        .build()));
+        when(casImportService.latestMeta("u1")).thenReturn(Optional.empty());
+        when(npsImportService.listMetasForOwner("u1")).thenReturn(List.of());
+        when(familyMemberService.listForOwner("u1")).thenReturn(List.of(
+                FamilyMember.builder().id("fm1").displayName("Member").build()));
+        when(portfolioService.getPortfoliosByUserId("u1")).thenReturn(List.of(
+                PortfolioModelV1.builder()
+                        .id(UUID.randomUUID())
+                        .name("Upstox")
+                        .brokerType(BrokerType.UPSTOX)
+                        .totalValue(50000.0)
+                        .assetCount(2)
+                        .build(),
+                PortfolioModelV1.builder()
+                        .id(UUID.fromString(linkedId))
+                        .name("Mirae")
+                        .brokerType(BrokerType.CAS_DEMAT)
+                        .dematBoid("1209290020946840")
+                        .totalValue(30000.0)
+                        .assetCount(1)
+                        .build()));
+
+        AccountsHubModel hub = accountsHubService.hubForUser("u1");
+        assertEquals(50000.0, hub.getDematAccounts().get(0).getHoldingValue(), 0.01);
+        assertEquals(30000.0, hub.getDematAccounts().get(1).getHoldingValue(), 0.01);
+        assertEquals(0.0, hub.getDematAccounts().get(2).getHoldingValue(), 0.01);
+        // Family persona Upstox stays 0.0 (does not leak primary book).
+        assertEquals(0.0, hub.getDematAccounts().get(3).getHoldingValue(), 0.01);
+        // Household total must not double-count enriched values.
+        assertEquals(80000.0, hub.getStats().getPrimaryTotalValue(), 0.01);
+        assertEquals(80000.0, hub.getStats().getHouseholdTotalValue(), 0.01);
+    }
 }
