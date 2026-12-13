@@ -118,12 +118,13 @@ class MutualFundNavServiceTest {
     }
 
     @Test
-    void amfiFallbackFillsWhenParserBatchMissing() {
+    void publicationReturnsLatestAmfiNavBeforeHistoryIsLoaded() {
         RestTemplate amfi = new RestTemplate();
         RestTemplate catalog = new RestTemplate();
         MockRestServiceServer amfiServer = MockRestServiceServer.bindTo(amfi).build();
         MockRestServiceServer catalogServer = MockRestServiceServer.bindTo(catalog).build();
-        MutualFundNavService service = new MutualFundNavService(amfi, catalog);
+        List<Runnable> queuedTasks = new ArrayList<>();
+        MutualFundNavService service = new MutualFundNavService(amfi, catalog, queuedTasks::add);
         ReflectionTestUtils.setField(service, "catalogBaseUrl", "http://am-parser.test");
         ReflectionTestUtils.setField(service, "latestUrl", "http://amfi.test/latest");
         ReflectionTestUtils.setField(service, "historyUrl", "http://amfi.test/history");
@@ -147,11 +148,14 @@ class MutualFundNavServiceTest {
                         """));
 
         try {
-            Map<String, MutualFundNavMark> marks = service.getMarks(List.of(isin));
+            Map<String, MutualFundNavMark> marks = service.getMarksForPublication(List.of(isin));
             MutualFundNavMark mark = marks.get(isin);
             assertNotNull(mark);
             assertEquals(40.6665, mark.nav());
-            assertEquals(40.513, mark.previousNav());
+            assertNull(mark.previousNav());
+            assertEquals(1, queuedTasks.size());
+            queuedTasks.get(0).run();
+            assertEquals(40.513, service.getMarks(List.of(isin)).get(isin).previousNav());
         } finally {
             service.stopLookupExecutor();
         }

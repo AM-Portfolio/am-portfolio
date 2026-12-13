@@ -41,6 +41,8 @@ public class EquityHoldingsMapper {
             .isin(equityModel.getIsin())
             .symbol(normalizedSymbol)
             .name(equityModel.getName())
+            .exchange(equityModel.getExchange())
+            .priceSource(equityModel.getPriceSource())
             .sector(equityModel.getSector())
             .industry(equityModel.getIndustry())
             .marketCap(equityModel.getMarketCap())

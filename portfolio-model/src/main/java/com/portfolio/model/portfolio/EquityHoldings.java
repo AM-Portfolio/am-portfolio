@@ -18,6 +18,7 @@ public class EquityHoldings {
    private String isin;
    private String symbol;
    private String name;
+   private String exchange;
    private String sector;
    private String industry;
    private String marketCap; // Formatted string (e.g. "1.5T")

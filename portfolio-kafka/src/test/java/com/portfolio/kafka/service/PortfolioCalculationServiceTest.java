@@ -50,7 +50,7 @@ class PortfolioCalculationServiceTest {
         PortfolioHoldings ph = new PortfolioHoldings();
         ph.setEquityHoldings(List.of(holding("AAPL", 1000.0)));
         when(holdingsService.getPortfolioHoldings("u1", "p1", TimeInterval.ONE_DAY)).thenReturn(ph);
-        when(calculator.enrichHoldings(any())).thenReturn(ph.getEquityHoldings());
+        when(calculator.enrichHoldingsForPublication(any())).thenReturn(ph.getEquityHoldings());
         when(calculator.calculateSummary(any(), anyDouble())).thenReturn(new PortfolioSummaryV1());
 
         when(newUserPortfolioFallbackService.resolveRequest("u1", "p1"))
@@ -69,7 +69,7 @@ class PortfolioCalculationServiceTest {
         PortfolioHoldings ph = new PortfolioHoldings();
         ph.setEquityHoldings(List.of(holding("AAPL", 1000.0)));
         when(holdingsService.getPortfolioHoldings("demo-owner", "demo-shared", TimeInterval.ONE_DAY)).thenReturn(ph);
-        when(calculator.enrichHoldings(any())).thenReturn(ph.getEquityHoldings());
+        when(calculator.enrichHoldingsForPublication(any())).thenReturn(ph.getEquityHoldings());
         when(calculator.calculateSummary(any(), anyDouble())).thenReturn(new PortfolioSummaryV1());
         when(newUserPortfolioFallbackService.resolveRequest("new-user", "demo-shared"))
                 .thenReturn(new NewUserPortfolioFallbackService.DemoResolution("demo-owner", "demo-shared"));
@@ -85,7 +85,7 @@ class PortfolioCalculationServiceTest {
         PortfolioHoldings ph = new PortfolioHoldings();
         ph.setEquityHoldings(List.of(holding("AAPL", 1000.0)));
         when(holdingsService.getPortfolioHoldings("u1", demoId.toString(), TimeInterval.ONE_DAY)).thenReturn(ph);
-        when(calculator.enrichHoldings(any())).thenReturn(ph.getEquityHoldings());
+        when(calculator.enrichHoldingsForPublication(any())).thenReturn(ph.getEquityHoldings());
         when(calculator.calculateSummary(any(), anyDouble())).thenReturn(new PortfolioSummaryV1());
         when(newUserPortfolioFallbackService.resolveRequest("u1", demoId.toString()))
                 .thenReturn(new NewUserPortfolioFallbackService.DemoResolution("u1", demoId.toString()));
@@ -110,7 +110,7 @@ class PortfolioCalculationServiceTest {
         PortfolioHoldings ph = new PortfolioHoldings();
         ph.setEquityHoldings(List.of(holding("AAPL", 500.0)));
         when(holdingsService.getPortfolioHoldings("u1", P1_ID.toString(), TimeInterval.ONE_DAY)).thenReturn(ph);
-        when(calculator.enrichHoldings(any())).thenReturn(ph.getEquityHoldings());
+        when(calculator.enrichHoldingsForPublication(any())).thenReturn(ph.getEquityHoldings());
         when(calculator.calculateSummary(any(), anyDouble())).thenReturn(new PortfolioSummaryV1());
 
         when(newUserPortfolioFallbackService.resolveRequest("u1", P1_ID.toString()))
@@ -154,11 +154,15 @@ class PortfolioCalculationServiceTest {
         verifyNoInteractions(calculator, producerService);
     }
 
-    @Test void processCalculation_eventContainsSummaryData() {
+    @Test void processCalculation_publishesEnrichedHoldingAndPriceSource() {
         PortfolioHoldings ph = new PortfolioHoldings();
         ph.setEquityHoldings(List.of(holding("AAPL", 1000.0)));
         when(holdingsService.getPortfolioHoldings("u1", "p1", TimeInterval.ONE_DAY)).thenReturn(ph);
-        when(calculator.enrichHoldings(any())).thenReturn(ph.getEquityHoldings());
+        EquityHoldings priced = holding("AAPL", 1000.0);
+        priced.setExchange("NSE");
+        priced.setPriceSource("LIVE");
+        priced.setCurrentPrice(115.0);
+        when(calculator.enrichHoldingsForPublication(any())).thenReturn(List.of(priced));
 
         PortfolioSummaryV1 summary = new PortfolioSummaryV1();
         summary.setCurrentValue(1100.0);
@@ -179,6 +183,10 @@ class PortfolioCalculationServiceTest {
         assertEquals("u1", cap.getValue().getUserId());
         assertEquals("p1", cap.getValue().getPortfolioId());
         assertEquals("PORTFOLIO_CALC", cap.getValue().getSource());
+        var equity = cap.getValue().getEquities().get(0);
+        assertEquals(115.0, equity.getCurrentPrice());
+        assertEquals("LIVE", equity.getPriceSource());
+        assertEquals("NSE", equity.getExchange());
     }
 
     @Test void processCalculation_calculatorThrows_propagatesException() {
@@ -191,7 +199,7 @@ class PortfolioCalculationServiceTest {
         
         // Remove unnecessary stubbings causing test to fail with Strictness
         // when(holdingsService.getPortfolioHoldings("u1", P1_ID.toString(), TimeInterval.ONE_DAY)).thenReturn(ph);
-        // when(calculator.enrichHoldings(any())).thenThrow(new RuntimeException("calc error"));
+        // when(calculator.enrichHoldingsForPublication(any())).thenThrow(new RuntimeException("calc error"));
         when(holdingsService.getPortfolioHoldings("u1", P1_ID.toString(), TimeInterval.ONE_DAY)).thenThrow(new RuntimeException("calc error"));
 
         assertThrows(RuntimeException.class, () -> service.processCalculation("u1", null, null));
@@ -203,7 +211,7 @@ class PortfolioCalculationServiceTest {
         PortfolioHoldings ph = new PortfolioHoldings();
         ph.setEquityHoldings(List.of(holding("A", 500.0), holding("B", null)));
         when(holdingsService.getPortfolioHoldings("u1", P1_ID.toString(), TimeInterval.ONE_DAY)).thenReturn(ph);
-        when(calculator.enrichHoldings(any())).thenReturn(ph.getEquityHoldings());
+        when(calculator.enrichHoldingsForPublication(any())).thenReturn(ph.getEquityHoldings());
         when(calculator.calculateSummary(any(), eq(500.0))).thenReturn(new PortfolioSummaryV1());
 
         when(newUserPortfolioFallbackService.resolveRequest("u1", P1_ID.toString()))

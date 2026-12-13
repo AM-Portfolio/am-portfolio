@@ -21,6 +21,7 @@ public class EquityModel extends AssetModel {
     private String industry;
     private String marketCap;
     private String exchange;
+    private String priceSource;
     private Double peRatio;
     private Double pbRatio;
     private Double dividendYield;
