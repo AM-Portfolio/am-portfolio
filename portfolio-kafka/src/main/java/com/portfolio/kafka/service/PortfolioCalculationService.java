@@ -23,7 +23,6 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
-import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -94,13 +93,19 @@ public class PortfolioCalculationService {
                     .mapToDouble(EquityHoldings::getInvestmentCost)
                     .sum();
 
-            List<EquityHoldings> enrichedHoldings = portfolioCalculator.enrichHoldings(holdings.getEquityHoldings());
+            List<EquityHoldings> enrichedHoldings = portfolioCalculator.enrichHoldingsForPublication(
+                    holdings.getEquityHoldings());
             PortfolioSummaryV1 summary = portfolioCalculator.calculateSummary(enrichedHoldings, totalInvestment);
 
-            PortfolioUpdateEvent updateEvent = mapToUpdateEvent(holdings, summary, userId, holdingsPortfolioId);
+            PortfolioModelV1 book = findBook(holdingsPortfolioId);
+            PortfolioUpdateEvent updateEvent = mapToUpdateEvent(enrichedHoldings, summary, userId, holdingsPortfolioId);
+            if (book != null) {
+                updateEvent.setName(book.getName());
+                updateEvent.setBrokerType(book.getBrokerType());
+            }
 
             // Never fan DEMO / template calcs into am-portfolio-update (trade upsert path).
-            boolean demoFanout = isDemoCalcTarget(holdingsUserId, userId, holdingsPortfolioId, portfolioId);
+            boolean demoFanout = isDemoCalcTarget(holdingsUserId, userId, holdingsPortfolioId, portfolioId, book);
 
             if (demoFanout) {
                 updateEvent.setSource("DEMO");
@@ -122,7 +127,8 @@ public class PortfolioCalculationService {
     }
 
     private boolean isDemoCalcTarget(
-            String holdingsUserId, String userId, String holdingsPortfolioId, String portfolioId) {
+            String holdingsUserId, String userId, String holdingsPortfolioId, String portfolioId,
+            PortfolioModelV1 book) {
         if (!holdingsUserId.equals(userId)) {
             return true;
         }
@@ -131,15 +137,18 @@ public class PortfolioCalculationService {
                 && (templateId.equals(holdingsPortfolioId) || templateId.equals(portfolioId))) {
             return true;
         }
+        return book != null && com.am.common.amcommondata.model.enums.PortfolioKind.isDemo(book.getPortfolioKind());
+    }
+
+    private PortfolioModelV1 findBook(String portfolioId) {
         try {
-            PortfolioModelV1 book = portfolioService.getPortfolioById(UUID.fromString(holdingsPortfolioId));
-            return book != null && com.am.common.amcommondata.model.enums.PortfolioKind.isDemo(book.getPortfolioKind());
+            return portfolioService.getPortfolioById(UUID.fromString(portfolioId));
         } catch (IllegalArgumentException ignored) {
-            return false;
+            return null;
         }
     }
 
-    private PortfolioUpdateEvent mapToUpdateEvent(PortfolioHoldings holdings, PortfolioSummaryV1 summary, String userId,
+    private PortfolioUpdateEvent mapToUpdateEvent(List<EquityHoldings> holdings, PortfolioSummaryV1 summary, String userId,
             String portfolioId) {
         PortfolioUpdateEvent event = new PortfolioUpdateEvent();
         event.setId(UUID.randomUUID());
@@ -161,12 +170,7 @@ public class PortfolioCalculationService {
             }
         }
 
-        if (holdings.getEquityHoldings() != null) {
-            List<EquityModel> equityModels = holdings.getEquityHoldings().stream()
-                    .map(this::mapToEquityModel)
-                    .collect(Collectors.toList());
-            event.setEquities(equityModels);
-        }
+        event.setEquities(holdings.stream().map(this::mapToEquityModel).toList());
 
         return event;
     }
@@ -177,10 +181,12 @@ public class PortfolioCalculationService {
                 .isin(holding.getIsin())
                 .symbol(holding.getSymbol())
                 .name(holding.getName())
+                .exchange(holding.getExchange())
                 .companyName(holding.getName())
                 .quantity(holding.getQuantity())
                 .avgBuyingPrice(holding.getAverageBuyingPrice())
                 .currentPrice(holding.getCurrentPrice())
+                .priceSource(holding.getPriceSource())
                 .currentValue(holding.getCurrentValue())
                 .investmentValue(holding.getInvestmentCost())
                 .profitLoss(holding.getGainLoss())

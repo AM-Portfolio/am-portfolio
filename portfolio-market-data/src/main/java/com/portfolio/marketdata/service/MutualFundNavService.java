@@ -113,6 +113,15 @@ public class MutualFundNavService {
      * Parser batch first; AMFI fills gaps so Manjeet-style ISINs still get 1D %.
      */
     public Map<String, MutualFundNavMark> getMarks(Iterable<String> isins) {
+        return getMarks(isins, false);
+    }
+
+    /** Resolve the latest NAV before publishing a portfolio snapshot. Prior NAV can warm in the background. */
+    public Map<String, MutualFundNavMark> getMarksForPublication(Iterable<String> isins) {
+        return getMarks(isins, true);
+    }
+
+    private Map<String, MutualFundNavMark> getMarks(Iterable<String> isins, boolean resolveLatestBeforeReturning) {
         if (isins == null) return Map.of();
         LinkedHashSet<String> keys = new LinkedHashSet<>();
         for (String raw : isins) {
@@ -164,6 +173,16 @@ public class MutualFundNavService {
         }
 
         if (!stillMissing.isEmpty()) {
+            if (resolveLatestBeforeReturning && stillMissing.stream().anyMatch(key -> !result.containsKey(key)
+                    && !markByIsin.containsKey(key))) {
+                Map<String, MutualFundNavMark> latest = loadLatest(false);
+                stillMissing.forEach(key -> {
+                    MutualFundNavMark mark = latest.get(key);
+                    if (mark != null) {
+                        result.putIfAbsent(key, mark);
+                    }
+                });
+            }
             scheduleAmfiFallback(stillMissing);
         }
 

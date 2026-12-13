@@ -108,6 +108,14 @@ public class PortfolioCalculator {
      */
     @Observed(name = "portfolio.enrich.holdings", contextualName = "enrich-equity-holdings")
     public List<EquityHoldings> enrichHoldings(List<EquityHoldings> equityHoldings) {
+        return enrichHoldings(equityHoldings, false);
+    }
+
+    public List<EquityHoldings> enrichHoldingsForPublication(List<EquityHoldings> equityHoldings) {
+        return enrichHoldings(equityHoldings, true);
+    }
+
+    private List<EquityHoldings> enrichHoldings(List<EquityHoldings> equityHoldings, boolean forPublication) {
         log.debug("Enriching {} equity holdings with price, performance, and market cap data",
                 equityHoldings != null ? equityHoldings.size() : 0);
 
@@ -156,7 +164,7 @@ public class PortfolioCalculator {
 
         // 2+3. Equity quotes and MF NAV in parallel with single bounded 2.0s budget
         // (never 3s + 6s sequential).
-        var quotesAndMf = fetchQuotesAndMfParallel(symbols, equityHoldings, "enrich");
+        var quotesAndMf = fetchQuotesAndMfParallel(symbols, equityHoldings, "enrich", forPublication);
         final Map<String, MarketData> finalApiDataForEnrich = quotesAndMf.apiData();
         final Map<String, MutualFundNavMark> finalMfMarks = quotesAndMf.mfMarks();
 
@@ -194,7 +202,7 @@ public class PortfolioCalculator {
             return equityHoldings;
         }
         List<String> symbols = quoteSymbols(equityHoldings);
-        var quotesAndMf = fetchQuotesAndMfParallel(symbols, equityHoldings, "reprice");
+        var quotesAndMf = fetchQuotesAndMfParallel(symbols, equityHoldings, "reprice", false);
         final Map<String, MarketData> finalApiData = quotesAndMf.apiData();
         final Map<String, MutualFundNavMark> finalMfMarks = quotesAndMf.mfMarks();
         final Map<String, StockPriceDocument> batchMongoPrices = loadBatchMongoPrices(equityHoldings);
@@ -225,7 +233,7 @@ public class PortfolioCalculator {
     }
 
     private QuotesAndMf fetchQuotesAndMfParallel(
-            List<String> symbols, List<EquityHoldings> equityHoldings, String phase) {
+            List<String> symbols, List<EquityHoldings> equityHoldings, String phase, boolean forPublication) {
         java.util.concurrent.CompletableFuture<Map<String, MarketData>> quotesFuture = java.util.concurrent.CompletableFuture
                 .supplyAsync(
                         () -> loadSessionQuotes(symbols), taskExecutor)
@@ -235,7 +243,7 @@ public class PortfolioCalculator {
                 });
         java.util.concurrent.CompletableFuture<Map<String, MutualFundNavMark>> mfFuture = java.util.concurrent.CompletableFuture
                 .supplyAsync(
-                        () -> loadMutualFundMarks(equityHoldings), taskExecutor)
+                        () -> loadMutualFundMarks(equityHoldings, forPublication), taskExecutor)
                 .exceptionally(ex -> {
                     log.warn("[Holdings] {} MF NAV fetch failed: {}", phase, ex.getMessage());
                     return Map.of();
@@ -323,7 +331,8 @@ public class PortfolioCalculator {
         }
     }
 
-    private Map<String, MutualFundNavMark> loadMutualFundMarks(List<EquityHoldings> equityHoldings) {
+    private Map<String, MutualFundNavMark> loadMutualFundMarks(List<EquityHoldings> equityHoldings,
+            boolean forPublication) {
         if (mutualFundNavService == null || equityHoldings == null || equityHoldings.isEmpty()) {
             return Map.of();
         }
@@ -346,7 +355,8 @@ public class PortfolioCalculator {
             return Map.of();
         }
         try {
-            Map<String, MutualFundNavMark> marks = mutualFundNavService.getMarks(isins);
+            Map<String, MutualFundNavMark> marks = forPublication
+                    ? mutualFundNavService.getMarksForPublication(isins) : mutualFundNavService.getMarks(isins);
             return marks != null ? marks : Map.of();
         } catch (Exception e) {
             log.warn("[Holdings] MF NAV fetch failed: {}", e.getMessage());
@@ -548,6 +558,12 @@ public class PortfolioCalculator {
             }
         }
 
+        if (schemeMf && currentPrice == null && HoldingInstrumentClassifier.PRICE_NAV.equals(holding.getPriceSource())
+                && holding.getCurrentPrice() != null && holding.getCurrentPrice() > 0) {
+            currentPrice = holding.getCurrentPrice();
+            priceSource = HoldingInstrumentClassifier.PRICE_NAV;
+        }
+
         // Equity / listed ETF waterfall (skip when scheme MF already marked)
         if (!schemeMf && marketDataMap != null) {
             MarketData apiItem = marketDataMap.get(symbol);
@@ -658,7 +674,8 @@ public class PortfolioCalculator {
                 assetClass, symbol, isin, priceSource, name));
 
         if (currentPrice != null) {
-            holding.setCurrentPrice(round(currentPrice));
+            holding.setCurrentPrice(HoldingInstrumentClassifier.PRICE_NAV.equals(priceSource)
+                    ? currentPrice : round(currentPrice));
 
             if (holding.getQuantity() != null) {
                 double currentValue = currentPrice * holding.getQuantity();
