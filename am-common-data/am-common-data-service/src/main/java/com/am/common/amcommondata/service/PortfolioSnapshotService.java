@@ -280,8 +280,8 @@ public class PortfolioSnapshotService {
         List<PortfolioSnapshotDocument> documents;
 
         if ("ALL".equals(frame)) {
-            // No date filter → fetch entire history, already sorted ASC by DB
-            documents = portfolioSnapshotRepository.findByUserIdOrderBySnapshotDateAsc(userId);
+            // No date filter → fetch entire history without heavy holdings arrays
+            documents = portfolioSnapshotRepository.findHistoryByUserIdOrderBySnapshotDateAsc(userId);
         } else if ("YTD".equals(frame)) {
             // Year to Date → January 1st of current year
             LocalDate fromDate = LocalDate.of(today.getYear(), 1, 1);

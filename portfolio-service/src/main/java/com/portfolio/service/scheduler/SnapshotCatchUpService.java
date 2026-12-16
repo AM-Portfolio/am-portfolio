@@ -266,9 +266,8 @@ public class SnapshotCatchUpService {
     }
 
     private LocalDate resolveEntry(EquityModel e) {
-        if (e.getCreatedAt() != null) {
-            return e.getCreatedAt().toLocalDate();
-        }
+        // createdAt is the DB/statement import timestamp, not the security's purchase date;
+        // returning null lets backfilled charts cover the full timeframe without upload-date cliffs.
         return null;
     }
 
@@ -408,7 +407,7 @@ public class SnapshotCatchUpService {
             List<PortfolioSnapshotDocument> latest = portfolioSnapshotRepository
                     .findByUserIdOrderBySnapshotDateDesc(userId, PageRequest.of(0, 1));
             if (latest.isEmpty()) {
-                LocalDate from = lifeStart != null ? lifeStart : yesterday.minusDays(Math.min(90, maxBackfillDays) - 1L);
+                LocalDate from = lifeStart != null ? lifeStart : yesterday.minusDays(Math.min(365, maxBackfillDays) - 1L);
                 if (from.isBefore(hardCap)) {
                     from = hardCap;
                 }
@@ -428,12 +427,10 @@ public class SnapshotCatchUpService {
             return new Window(from, yesterday);
         }
 
-        // FULL / MERGE: lifespan ∩ hardCap..yesterday.
-        // Email books without equity createdAt/asOf must NOT fall back to full max-backfill
-        // (730d × N tickers opens market CB and leaves charts empty). Prefer ~90d.
+        // FULL / MERGE: lifespan ∩ hardCap..yesterday (default 365d so 1W..1Y charts are complete).
         LocalDate from = lifeStart != null
                 ? lifeStart
-                : yesterday.minusDays(Math.min(90, maxBackfillDays) - 1L);
+                : yesterday.minusDays(Math.min(365, maxBackfillDays) - 1L);
         if (from.isBefore(hardCap)) {
             from = hardCap;
         }
