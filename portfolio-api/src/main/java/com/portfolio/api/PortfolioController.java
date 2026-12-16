@@ -823,13 +823,11 @@ public class PortfolioController {
         log.info("PortfolioController - getPortfolioHistory called - User: {}, TimeFrame: {}, persona: {}",
                 res.userId(), timeFrame, persona);
 
+        java.util.concurrent.CompletableFuture<PortfolioSummaryV1> liveFut = java.util.concurrent.CompletableFuture
+                .supplyAsync(() -> portfolioDashboardService.overviewPortfolio(res.userId(), TimeInterval.ONE_DAY, persona));
         List<PortfolioSnapshotModel> history = portfolioSnapshotService.getHistory(res.userId(), res.portfolioId(),
                 timeFrame);
-        if (history == null) {
-            history = Collections.emptyList();
-        }
-        // persona is accepted for API parity with summary/intraday; aggregate snapshots
-        // are household-level today.
+        history = withLiveTodayPoint(res.userId(), null, persona, timeFrame, history, liveFut);
         return ResponseEntity.ok(toHistoryResponse(res.userId(), history));
     }
 
@@ -848,11 +846,11 @@ public class PortfolioController {
         log.info("PortfolioController - getSpecificPortfolioHistory called - User: {}, Portfolio: {}, TimeFrame: {}",
                 res.userId(), res.portfolioId(), timeFrame);
 
+        java.util.concurrent.CompletableFuture<PortfolioSummaryV1> liveFut = java.util.concurrent.CompletableFuture
+                .supplyAsync(() -> portfolioDashboardService.overviewPortfolio(res.userId(), res.portfolioId(), TimeInterval.ONE_DAY));
         List<PortfolioSnapshotModel> history = portfolioSnapshotService.getHistory(res.userId(), res.portfolioId(),
                 timeFrame);
-        if (history == null) {
-            history = Collections.emptyList();
-        }
+        history = withLiveTodayPoint(res.userId(), res.portfolioId(), null, timeFrame, history, liveFut);
         return ResponseEntity.ok(toHistoryResponse(res.userId(), history));
     }
 
@@ -923,6 +921,57 @@ public class PortfolioController {
         emitter.onError(ignored -> cleanup.run());
         portfolioImportProgressRedisService.get(id, userId).ifPresent(sendStatus);
         return emitter;
+    }
+
+    private List<PortfolioSnapshotModel> withLiveTodayPoint(
+            String userId,
+            String portfolioId,
+            String persona,
+            String timeFrame,
+            List<PortfolioSnapshotModel> history,
+            java.util.concurrent.CompletableFuture<PortfolioSummaryV1> liveFut) {
+        List<PortfolioSnapshotModel> result = history != null ? new java.util.ArrayList<>(history)
+                : new java.util.ArrayList<>();
+        if ("1W".equalsIgnoreCase(timeFrame) && result.size() < 2) {
+            List<PortfolioSnapshotModel> month = portfolioSnapshotService.getHistory(userId, portfolioId, "1M");
+            if (month != null && !month.isEmpty()) {
+                int from = Math.max(0, month.size() - 7);
+                result = new java.util.ArrayList<>(month.subList(from, month.size()));
+            }
+        }
+        java.time.LocalDate today = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata"));
+        java.time.LocalDate lastDate = result.isEmpty() ? null : result.get(result.size() - 1).getSnapshotDate();
+        if (lastDate == null || lastDate.isBefore(today)) {
+            if (lastDate != null && lastDate.isBefore(today.minusDays(1))) {
+                try {
+                    portfolioHistoryJobService.enqueue(userId, HistoryJobMode.GAP, portfolioId);
+                } catch (Exception e) {
+                    log.debug("History GAP catchup enqueue skipped for user={}: {}", userId, e.getMessage());
+                }
+            }
+            try {
+                PortfolioSummaryV1 live = liveFut != null
+                        ? liveFut.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                        : (portfolioId != null
+                                ? portfolioDashboardService.overviewPortfolio(userId, portfolioId, TimeInterval.ONE_DAY)
+                                : portfolioDashboardService.overviewPortfolio(userId, TimeInterval.ONE_DAY, persona));
+                if (live != null && live.getCurrentValue() != null && live.getCurrentValue() > 0) {
+                    result.add(com.am.common.amcommondata.model.PortfolioSnapshotModel.builder()
+                            .snapshotDate(today)
+                            .totalUserWealth(live.getCurrentValue())
+                            .totalUserWealthOpen(live.getCurrentValue())
+                            .totalUserWealthHigh(live.getCurrentValue())
+                            .totalUserWealthLow(live.getCurrentValue())
+                            .totalUserInvestment(live.getInvestmentValue())
+                            .totalUserGainLoss(live.getTotalGainLoss())
+                            .totalUserGainLossPercentage(live.getTotalGainLossPercentage())
+                            .build());
+                }
+            } catch (Exception e) {
+                log.debug("Live today point append skipped for user={}: {}", userId, e.getMessage());
+            }
+        }
+        return result;
     }
 
     private PortfolioHistoryResponse toHistoryResponse(String userId, List<PortfolioSnapshotModel> points) {
