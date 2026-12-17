@@ -65,8 +65,9 @@ public class PortfolioIntradayService {
     private static final LocalTime MARKET_OPEN = LocalTime.of(9, 15);
     private static final LocalTime MARKET_CLOSE = LocalTime.of(15, 30);
     private static final long INTRADAY_L1_TTL_MS = 60_000L;
+    private static final long INTRADAY_L1_STALE_TTL_MS = 600_000L;
 
-    private record IntradayL1(List<IntradayDataPoint> points, long expiresAtMs) {
+    private record IntradayL1(List<IntradayDataPoint> points, long expiresAtMs, long staleUntilMs, boolean degenerate) {
     }
 
     private final java.util.concurrent.ConcurrentHashMap<String, IntradayL1> intradayL1 = new java.util.concurrent.ConcurrentHashMap<>();
@@ -91,8 +92,35 @@ public class PortfolioIntradayService {
         }
         String flightKey = userId + "|" + (cachePortfolioId != null ? cachePortfolioId : "all");
 
+        long nowMs = System.currentTimeMillis();
         IntradayL1 l1 = intradayL1.get(flightKey);
-        if (l1 != null && l1.expiresAtMs() > System.currentTimeMillis()) {
+        if (l1 != null && l1.expiresAtMs() > nowMs) {
+            return l1.points();
+        }
+        final String resolvedCachePortfolioId = cachePortfolioId;
+        if (l1 != null && !l1.degenerate() && l1.staleUntilMs() > nowMs) {
+            java.util.concurrent.CompletableFuture<List<IntradayDataPoint>> bg = new java.util.concurrent.CompletableFuture<>();
+            if (intradayInFlight.putIfAbsent(flightKey, bg) == null) {
+                java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    try {
+                        List<IntradayDataPoint> refreshed = computeIntraday(userId, portfolioId, persona,
+                                resolvedCachePortfolioId, today, nowIST, marketOpen);
+                        boolean degenerate = isDegenerateIntradaySeries(refreshed);
+                        long nowRef = System.currentTimeMillis();
+                        long freshTtl = degenerate ? 5_000L : INTRADAY_L1_TTL_MS;
+                        intradayL1.put(flightKey, new IntradayL1(
+                                refreshed,
+                                nowRef + freshTtl,
+                                nowRef + (degenerate ? 5_000L : INTRADAY_L1_STALE_TTL_MS),
+                                degenerate));
+                        bg.complete(refreshed);
+                    } catch (Throwable t) {
+                        bg.completeExceptionally(t);
+                    } finally {
+                        intradayInFlight.remove(flightKey, bg);
+                    }
+                });
+            }
             return l1.points();
         }
 
@@ -108,7 +136,16 @@ public class PortfolioIntradayService {
         try {
             List<IntradayDataPoint> computed = computeIntraday(userId, portfolioId, persona, cachePortfolioId, today,
                     nowIST, marketOpen);
-            intradayL1.put(flightKey, new IntradayL1(computed, System.currentTimeMillis() + INTRADAY_L1_TTL_MS));
+            boolean degenerate = isDegenerateIntradaySeries(computed);
+            if (!(marketOpen && degenerate)) {
+                long l1TtlMs = degenerate ? 5_000L : INTRADAY_L1_TTL_MS;
+                long nowDone = System.currentTimeMillis();
+                intradayL1.put(flightKey, new IntradayL1(
+                        computed,
+                        nowDone + l1TtlMs,
+                        nowDone + (degenerate ? 5_000L : INTRADAY_L1_STALE_TTL_MS),
+                        degenerate));
+            }
             created.complete(computed);
             return computed;
         } catch (RuntimeException ex) {
@@ -164,12 +201,12 @@ public class PortfolioIntradayService {
                 }
 
                 double holdingValue = 0.0;
-                if (h.getCurrentValue() != null) {
+                if (h.getCurrentPrice() != null && h.getCurrentPrice() > 0 && h.getQuantity() != null) {
+                    holdingValue = h.getCurrentPrice() * h.getQuantity();
+                } else if (h.getCurrentValue() != null) {
                     holdingValue = h.getCurrentValue();
                 } else if (h.getInvestmentCost() != null && h.getInvestmentCost() > 0) {
                     holdingValue = h.getInvestmentCost();
-                } else if (h.getCurrentPrice() != null && h.getQuantity() != null) {
-                    holdingValue = h.getCurrentPrice() * h.getQuantity();
                 }
                 liveTotalValue += holdingValue;
                 if (h.getPortfolioId() != null && !h.getPortfolioId().isBlank() && holdingValue != 0.0) {
@@ -217,6 +254,7 @@ public class PortfolioIntradayService {
         // Exclude MF ISINs and non-quoted fixed-income/cash/NPS tickers from 1D OHLC chart lookup
         List<String> symbols = symbolQty.keySet().stream()
                 .filter(s -> s != null && !s.isBlank())
+                .filter(s -> !s.chars().anyMatch(Character::isWhitespace))
                 .filter(s -> !s.toUpperCase(java.util.Locale.ROOT).startsWith("INF"))
                 .filter(s -> !com.portfolio.model.resolver.TradingSymbolResolver.looksLikeIsin(s))
                 .toList();
@@ -225,8 +263,17 @@ public class PortfolioIntradayService {
         Map<String, Double> holdingsPrices = new HashMap<>();
         if (liveHoldings != null && liveHoldings.getEquityHoldings() != null) {
             for (EquityHoldings h : liveHoldings.getEquityHoldings()) {
-                if (h.getSymbol() != null && h.getCurrentPrice() != null && h.getCurrentPrice() > 0) {
+                if (h.getSymbol() == null) {
+                    continue;
+                }
+                if (h.getCurrentPrice() != null && h.getCurrentPrice() > 0) {
                     holdingsPrices.putIfAbsent(h.getSymbol(), h.getCurrentPrice());
+                } else if (h.getQuantity() != null && h.getQuantity() > 0) {
+                    double fallbackVal = h.getCurrentValue() != null ? h.getCurrentValue()
+                            : (h.getInvestmentCost() != null && h.getInvestmentCost() > 0 ? h.getInvestmentCost() : 0.0);
+                    if (fallbackVal > 0) {
+                        holdingsPrices.putIfAbsent(h.getSymbol(), fallbackVal / h.getQuantity());
+                    }
                 }
             }
         }
@@ -234,19 +281,33 @@ public class PortfolioIntradayService {
                 .filter(s -> !holdingsPrices.containsKey(s))
                 .toList();
 
-        LocalDate sessionDate = resolveSessionDate(today, nowIST, marketOpen);
-        log.debug("[Intraday] Session date={} marketOpen={} symbols={} missingPrices={}",
-                sessionDate, marketOpen, symbols.size(), missingPriceSymbols.size());
+        List<String> chartSymbols = symbols.stream()
+                .sorted((a, b) -> Double.compare(
+                        symbolQty.getOrDefault(b, 0.0) * holdingsPrices.getOrDefault(b, 0.0),
+                        symbolQty.getOrDefault(a, 0.0) * holdingsPrices.getOrDefault(a, 0.0)))
+                .limit(60)
+                .toList();
 
-        java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalChartsResponse> chartsFut = java.util.concurrent.CompletableFuture
-                .supplyAsync(() -> {
-                    try {
-                        return marketDataService.getHistoricalCharts(symbols, "1D");
-                    } catch (Exception e) {
-                        log.warn("[Intraday] Failed to fetch historical charts: {}", e.getMessage());
-                        return null;
-                    }
-                });
+        LocalDate sessionDate = resolveSessionDate(today, nowIST, marketOpen);
+        log.debug("[Intraday] Session date={} marketOpen={} symbols={} chartSymbols={} missingPrices={}",
+                sessionDate, marketOpen, symbols.size(), chartSymbols.size(), missingPriceSymbols.size());
+
+        final int batchSize = 20;
+        final int batchCount = Math.max(1, (chartSymbols.size() + batchSize - 1) / batchSize);
+        java.util.concurrent.ExecutorService batchExec =
+                java.util.concurrent.Executors.newFixedThreadPool(Math.min(3, batchCount));
+        List<java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalChartsResponse>> chartBatchFuts = new ArrayList<>();
+        for (int i = 0; i < chartSymbols.size(); i += batchSize) {
+            List<String> batch = chartSymbols.subList(i, Math.min(i + batchSize, chartSymbols.size()));
+            chartBatchFuts.add(java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                try {
+                    return marketDataService.getHistoricalCharts(batch, "1D");
+                } catch (Exception e) {
+                    log.warn("[Intraday] Failed to fetch historical charts batch ({}): {}", batch.size(), e.getMessage());
+                    return null;
+                }
+            }, batchExec));
+        }
         java.util.concurrent.CompletableFuture<Map<String, Double>> missingPricesFut = missingPriceSymbols.isEmpty()
                 ? java.util.concurrent.CompletableFuture.completedFuture(Map.of())
                 : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
@@ -257,16 +318,27 @@ public class PortfolioIntradayService {
                         log.warn("[Intraday] Failed to fetch missing live prices: {}", e.getMessage());
                         return Map.of();
                     }
-                });
+                }, batchExec);
 
-        com.portfolio.marketdata.model.HistoricalChartsResponse chartResponse = null;
+        List<java.util.concurrent.CompletableFuture<?>> allFuts = new ArrayList<>(chartBatchFuts);
+        allFuts.add(missingPricesFut);
         try {
-            java.util.concurrent.CompletableFuture.allOf(chartsFut, missingPricesFut)
-                    .get(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            java.util.concurrent.CompletableFuture.allOf(allFuts.toArray(new java.util.concurrent.CompletableFuture[0]))
+                    .get(8000, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Exception e) {
             log.warn("[Intraday] Parallel charts/prices await hit timeout: {}", e.getMessage());
+        } finally {
+            batchExec.shutdownNow();
         }
-        chartResponse = chartsFut.getNow(null);
+        Map<String, com.portfolio.marketdata.model.HistoricalData> mergedCharts = new HashMap<>();
+        for (var fut : chartBatchFuts) {
+            com.portfolio.marketdata.model.HistoricalChartsResponse part = fut.getNow(null);
+            if (part != null && part.getData() != null) {
+                mergedCharts.putAll(part.getData());
+            }
+        }
+        com.portfolio.marketdata.model.HistoricalChartsResponse chartResponse = new com.portfolio.marketdata.model.HistoricalChartsResponse();
+        chartResponse.setData(mergedCharts);
 
         // ── STEP 4: Build time-series: candle time → {symbol → closePrice} ───
         // Keys must match symbolQty (holdings symbols); API/Mongo may return NSE_EQ:X.
@@ -404,27 +476,36 @@ public class PortfolioIntradayService {
         }
 
         // ── STEP 6: LTP Stitching (Industry Standard real-time update) ───
-        if (marketOpen && livePrices != null && !livePrices.isEmpty()) {
+        // Anchor final live tick to liveTotalValue & liveValueByPortfolio so 1D %
+        // matches the top KPI card exactly across All Portfolios and single books.
+        if (marketOpen && (liveTotalValue > 0 || (livePrices != null && !livePrices.isEmpty()))) {
             LocalTime nowTime = nowIST.withSecond(0).withNano(0);
+            double totalWealth = liveTotalValue > 0 ? liveTotalValue : (liveEquityWealth + missingAssetValue);
+            List<PortfolioIntradayEntry> liveEntries = portfolioEntriesLive(
+                    qtyByPortfolio, nameByPortfolio, liveValueByPortfolio, todayGlByPortfolio, livePrices, lastKnown);
             if (latestCandle == null || nowTime.isAfter(latestCandle)) {
-                double totalWealth = liveEquityWealth + missingAssetValue;
                 result.add(makeGlobalPoint(
                         nowTime.toString(),
                         totalWealth,
                         baselineWealth,
                         true,
-                        portfolioEntries(qtyByPortfolio, nameByPortfolio, liveValueByPortfolio, todayGlByPortfolio,
-                                lastKnown)));
+                        liveEntries));
+            } else if (!result.isEmpty()) {
+                result.set(result.size() - 1, makeGlobalPoint(
+                        result.get(result.size() - 1).getTimestamp(),
+                        totalWealth,
+                        baselineWealth,
+                        true,
+                        liveEntries));
             }
         }
 
         result = guardAbsurdSessionCliff(result);
 
-        // Cache even flat/sparse series (with 1-min open TTL or off-hours TTL) so
-        // degenerate books do not recompute 20s per click.
-        if (intradayRedisService != null && !result.isEmpty()) {
-            boolean openTtl = marketOpen || isDegenerateIntradaySeries(result);
-            intradayRedisService.cacheIntradayData(userId, cachePortfolioId, result, openTtl);
+        // Never poison Redis during live market hours with a flat/degenerate fallback.
+        boolean degenerate = isDegenerateIntradaySeries(result);
+        if (intradayRedisService != null && !result.isEmpty() && !(marketOpen && degenerate)) {
+            intradayRedisService.cacheIntradayData(userId, cachePortfolioId, result, marketOpen || degenerate);
         }
 
         return result;
@@ -563,13 +644,15 @@ public class PortfolioIntradayService {
         return null;
     }
 
-    /** True when wealth barely moves (flat LTP seed / empty candles). */
+    /** True when wealth barely moves after 09:15 open (flat LTP seed / empty candles). */
     static boolean isDegenerateIntradaySeries(List<IntradayDataPoint> points) {
         if (points == null || points.size() <= 1) {
             return true;
         }
+        int startIdx = points.size() <= 2 ? 0 : 1;
         java.util.HashSet<Long> uniqueCents = new java.util.HashSet<>();
-        for (IntradayDataPoint p : points) {
+        for (int i = startIdx; i < points.size(); i++) {
+            IntradayDataPoint p = points.get(i);
             if (p == null) {
                 continue;
             }
@@ -722,6 +805,52 @@ public class PortfolioIntradayService {
                     })
                     .sum();
             double live = liveValueByPortfolio.getOrDefault(id, 0.0);
+            double todayGl = todayGlByPortfolio.getOrDefault(id, 0.0);
+            double baseline = live - todayGl;
+            if (value <= 0) {
+                value = baseline;
+            }
+            double change = value - baseline;
+            double changePct = baseline > 0 ? (change / baseline) * 100.0 : 0.0;
+            String name = nameByPortfolio.get(id);
+            entries.add(PortfolioIntradayEntry.builder()
+                    .portfolioId(id)
+                    .portfolioName(name != null && !name.isBlank() ? name : "Portfolio")
+                    .value(value)
+                    .changeFromOpen(change)
+                    .changeFromOpenPct(changePct)
+                    .build());
+        }
+        return entries;
+    }
+
+    private List<PortfolioIntradayEntry> portfolioEntriesLive(
+            Map<String, Map<String, Double>> qtyByPortfolio,
+            Map<String, String> nameByPortfolio,
+            Map<String, Double> liveValueByPortfolio,
+            Map<String, Double> todayGlByPortfolio,
+            Map<String, Double> livePrices,
+            Map<String, Double> lastKnown) {
+        if (qtyByPortfolio.isEmpty()) {
+            return List.of();
+        }
+        Map<String, Double> merged = new HashMap<>();
+        if (lastKnown != null) {
+            merged.putAll(lastKnown);
+        }
+        if (livePrices != null) {
+            merged.putAll(livePrices);
+        }
+        List<PortfolioIntradayEntry> entries = new ArrayList<>();
+          for (Map.Entry<String, Map<String, Double>> book : qtyByPortfolio.entrySet()) {
+            String id = book.getKey();
+            double live = liveValueByPortfolio.getOrDefault(id, 0.0);
+            double value = live > 0 ? live : book.getValue().entrySet().stream()
+                    .mapToDouble(sq -> {
+                        Double price = merged.get(sq.getKey());
+                        return (price != null ? price : 0.0) * sq.getValue();
+                    })
+                    .sum();
             double todayGl = todayGlByPortfolio.getOrDefault(id, 0.0);
             double baseline = live - todayGl;
             if (value <= 0) {

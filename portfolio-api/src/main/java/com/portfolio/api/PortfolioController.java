@@ -97,6 +97,7 @@ public class PortfolioController {
     private final PortfolioHistoryJobService portfolioHistoryJobService;
     private final PortfolioImportProgressRedisService portfolioImportProgressRedisService;
     private final PortfolioIntradayService portfolioIntradayService;
+    private final com.portfolio.service.portfolio.PortfolioHistoryQueryService portfolioHistoryQueryService;
     @org.springframework.lang.Nullable
     private final ActiveMarketSymbolPublisher activeMarketSymbolPublisher;
     private final PortfolioEquitySymbolNormalizer portfolioEquitySymbolNormalizer;
@@ -823,14 +824,8 @@ public class PortfolioController {
         log.info("PortfolioController - getPortfolioHistory called - User: {}, TimeFrame: {}, persona: {}",
                 res.userId(), timeFrame, persona);
 
-        List<PortfolioSnapshotModel> history = portfolioSnapshotService.getHistory(res.userId(), res.portfolioId(),
-                timeFrame);
-        if (history == null) {
-            history = Collections.emptyList();
-        }
-        // persona is accepted for API parity with summary/intraday; aggregate snapshots
-        // are household-level today.
-        return ResponseEntity.ok(toHistoryResponse(res.userId(), history));
+        return ResponseEntity.ok(
+                portfolioHistoryQueryService.getPortfolioHistory(res.userId(), res.portfolioId(), persona, timeFrame));
     }
 
     @Operation(summary = "Get specific portfolio history", description = "Retrieves the snapshot history of a specific portfolio for a user with the specified timeframe.", operationId = "getSpecificPortfolioHistory")
@@ -848,12 +843,8 @@ public class PortfolioController {
         log.info("PortfolioController - getSpecificPortfolioHistory called - User: {}, Portfolio: {}, TimeFrame: {}",
                 res.userId(), res.portfolioId(), timeFrame);
 
-        List<PortfolioSnapshotModel> history = portfolioSnapshotService.getHistory(res.userId(), res.portfolioId(),
-                timeFrame);
-        if (history == null) {
-            history = Collections.emptyList();
-        }
-        return ResponseEntity.ok(toHistoryResponse(res.userId(), history));
+        return ResponseEntity.ok(
+                portfolioHistoryQueryService.getPortfolioHistory(res.userId(), res.portfolioId(), null, timeFrame));
     }
 
     @Operation(summary = "Get portfolio history build status", description = "Lightweight poll for chart sync UI while history is building.", operationId = "getPortfolioHistoryStatus")
@@ -923,38 +914,6 @@ public class PortfolioController {
         emitter.onError(ignored -> cleanup.run());
         portfolioImportProgressRedisService.get(id, userId).ifPresent(sendStatus);
         return emitter;
-    }
-
-    private PortfolioHistoryResponse toHistoryResponse(String userId, List<PortfolioSnapshotModel> points) {
-        PortfolioHistoryStatusResponse status;
-        try {
-            status = portfolioHistoryJobService.getStatus(userId);
-        } catch (Exception e) {
-            log.warn("PortfolioController - history status lookup failed userId={}: {}", userId, e.getMessage());
-            status = PortfolioHistoryStatusResponse.builder()
-                    .historyStatus(points.isEmpty() ? HistoryStatus.EMPTY : HistoryStatus.READY)
-                    .phase(HistoryJobPhase.READY)
-                    .coverageDays(points.size())
-                    .build();
-        }
-        HistoryStatus hs = status.getHistoryStatus();
-        if (hs == null || hs == HistoryStatus.EMPTY) {
-            hs = points.isEmpty() ? HistoryStatus.EMPTY : HistoryStatus.READY;
-        }
-        if (status.getPhase() != null
-                && status.getPhase() != HistoryJobPhase.READY
-                && status.getPhase() != HistoryJobPhase.FAILED) {
-            hs = HistoryStatus.BUILDING;
-        }
-        return PortfolioHistoryResponse.builder()
-                .points(points)
-                .historyStatus(hs)
-                .phase(status.getPhase())
-                .startedAt(status.getStartedAt())
-                .historyFrom(status.getHistoryFrom())
-                .historyTo(status.getHistoryTo())
-                .coverageDays(status.getCoverageDays())
-                .build();
     }
 
     /**

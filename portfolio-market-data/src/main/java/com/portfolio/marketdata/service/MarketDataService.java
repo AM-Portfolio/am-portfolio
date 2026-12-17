@@ -86,11 +86,9 @@ public class MarketDataService {
      */
     private final com.github.benmanes.caffeine.cache.Cache<String, Boolean> priorClosePrefetchAttempted;
 
-    private final com.github.benmanes.caffeine.cache.Cache<String, com.portfolio.marketdata.model.HistoricalData> chartCache = com.github.benmanes.caffeine.cache.Caffeine
-            .newBuilder()
-            .expireAfterWrite(3, java.util.concurrent.TimeUnit.MINUTES)
-            .maximumSize(5000)
-            .build();
+    private final com.github.benmanes.caffeine.cache.Cache<String, com.portfolio.marketdata.model.HistoricalData> chartCache;
+
+    private final com.github.benmanes.caffeine.cache.Cache<String, Boolean> intraday1DMissCache;
 
     private final java.util.concurrent.Executor taskExecutor;
     private final java.util.concurrent.Executor externalApiExecutor;
@@ -152,6 +150,26 @@ public class MarketDataService {
         this.priorClosePrefetchAttempted = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
                 .expireAfterWrite(missTtlMinutes, java.util.concurrent.TimeUnit.MINUTES)
                 .maximumSize(20000)
+                .build();
+        int chartTtlMinutes = (config != null && config.getChartCacheTtlMinutes() > 0)
+                ? config.getChartCacheTtlMinutes()
+                : 3;
+        long chartMaxSize = (config != null && config.getChartCacheMaxSize() > 0)
+                ? config.getChartCacheMaxSize()
+                : 5000L;
+        this.chartCache = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                .expireAfterWrite(chartTtlMinutes, java.util.concurrent.TimeUnit.MINUTES)
+                .maximumSize(chartMaxSize)
+                .build();
+        int intradayMissTtl = (config != null && config.getIntraday1DMissTtlMinutes() > 0)
+                ? config.getIntraday1DMissTtlMinutes()
+                : 2;
+        long intradayMissMax = (config != null && config.getIntraday1DMissMaxSize() > 0)
+                ? config.getIntraday1DMissMaxSize()
+                : 2000L;
+        this.intraday1DMissCache = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                .expireAfterWrite(intradayMissTtl, java.util.concurrent.TimeUnit.MINUTES)
+                .maximumSize(intradayMissMax)
                 .build();
     }
 
@@ -1807,13 +1825,38 @@ public class MarketDataService {
         // chart
         // when tick history was empty (common on dig). Always prefer API candles.
         if (!fallbackSymbols.isEmpty()) {
-            log.warn("[Intraday-Mongo] {} symbols missing from DB, fetching 1D candles via historical-charts API: {}",
-                    fallbackSymbols.size(),
-                    fallbackSymbols.size() <= 20 ? fallbackSymbols : fallbackSymbols.size() + " symbols");
-            try {
-                callExternalApiForRange(fallbackSymbols, "1D", partial, cleanToRaw);
-            } catch (Exception e) {
-                log.error("[Intraday-Mongo] historical-charts API fallback failed: {}", e.getMessage());
+            List<String> apiFallbackSymbols = fallbackSymbols.stream()
+                    .filter(s -> intraday1DMissCache.getIfPresent(s) == null)
+                    .collect(Collectors.toList());
+            if (!apiFallbackSymbols.isEmpty()) {
+                long fallbackTimeoutMs = (config != null && config.getIntraday1DApiFallbackTimeoutMs() > 0)
+                        ? config.getIntraday1DApiFallbackTimeoutMs()
+                        : 4000L;
+                log.warn("[Intraday-Mongo] {} symbols missing from DB, fetching 1D candles via historical-charts API ({}ms cap): {}",
+                        apiFallbackSymbols.size(),
+                        fallbackTimeoutMs,
+                        apiFallbackSymbols.size() <= 20 ? apiFallbackSymbols : apiFallbackSymbols.size() + " symbols");
+                try {
+                    java.util.concurrent.CompletableFuture<com.portfolio.marketdata.model.HistoricalChartsResponse> apiFut =
+                            java.util.concurrent.CompletableFuture.supplyAsync(
+                                    () -> callExternalApiForRange(apiFallbackSymbols, "1D", partial, cleanToRaw),
+                                    taskExecutor);
+                    apiFut.get(fallbackTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.TimeoutException te) {
+                    log.warn("[Intraday-Mongo] historical-charts API fallback exceeded {}ms cap for {} symbols — preserving Mongo candles",
+                            fallbackTimeoutMs, apiFallbackSymbols.size());
+                    for (String sym : apiFallbackSymbols) {
+                        String rawSym = cleanToRaw.getOrDefault(sym, sym);
+                        if (!partial.getData().containsKey(rawSym) && !partial.getData().containsKey(sym)) {
+                            intraday1DMissCache.put(sym, Boolean.TRUE);
+                        }
+                    }
+                } catch (Exception e) {
+                    log.error("[Intraday-Mongo] historical-charts API fallback failed: {}", e.getMessage());
+                    for (String sym : apiFallbackSymbols) {
+                        intraday1DMissCache.put(sym, Boolean.TRUE);
+                    }
+                }
             }
 
             // Last resort: only symbols still missing after API — flat live price so
@@ -1824,6 +1867,7 @@ public class MarketDataService {
                 if (!partial.getData().containsKey(rawSymbol)
                         && !partial.getData().containsKey(cleanSymbol)) {
                     stillMissing.add(cleanSymbol);
+                    intraday1DMissCache.put(cleanSymbol, Boolean.TRUE);
                 }
             }
             if (!stillMissing.isEmpty() && stockPriceMongoService != null) {
