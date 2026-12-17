@@ -185,4 +185,28 @@ class MarketDataServiceTest {
         assertEquals(96.33, result.get("GROWWDEFNC").getLastPrice());
         verify(marketDataApiClient, never()).getOhlcData(anyList(), anyString(), anyBoolean());
     }
+
+    @Test
+    void getHistoricalCharts_1D_preservesMongoCandlesWhenApiFailsAndCachesMiss() {
+        long now = System.currentTimeMillis();
+        var tick = com.am.common.amcommondata.document.price.StockPriceHistoryDocument.builder()
+                .symbol("RELIANCE")
+                .price(1300.0)
+                .timestampMinute(now)
+                .build();
+        when(stockPriceHistoryMongoService.getIntradayHistory(anyList(), anyLong()))
+                .thenReturn(Map.of("RELIANCE", List.of(tick)));
+        when(marketDataApiClient.getHistoricalCharts(anyList(), eq("1D")))
+                .thenReturn(Mono.error(new RuntimeException("simulated upstream timeout")));
+        when(stockPriceMongoService.getPrices(anyList())).thenReturn(Map.of());
+
+        var first = marketDataService.getHistoricalCharts(List.of("RELIANCE", "NSDL"), "1D");
+        assertNotNull(first);
+        assertTrue(first.getData().containsKey("RELIANCE"));
+        assertEquals(1300.0, first.getData().get("RELIANCE").getDataPoints().get(0).getClose());
+
+        // Second call for NSDL alone should hit the 2-min miss cache and skip external API
+        marketDataService.getHistoricalCharts(List.of("NSDL"), "1D");
+        verify(marketDataApiClient, org.mockito.Mockito.times(1)).getHistoricalCharts(anyList(), eq("1D"));
+    }
 }
