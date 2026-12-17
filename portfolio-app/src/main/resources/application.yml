@@ -296,6 +296,11 @@ market-data:
     passthrough-instrument-prefixes: ${MARKET_DATA_PASSTHROUGH_INSTRUMENT_PREFIXES:NSE_FO,NSE_INDEX,BSE_EQ,BSE_FO,BSE_INDEX,MCX_FO}
     # Caffeine miss-marker TTL (not Redis); successful priorClose stays ~18h
     prior-close-miss-ttl-minutes: ${MARKET_DATA_PRIOR_CLOSE_MISS_TTL_MINUTES:15}
+    chart-cache-ttl-minutes: ${MARKET_DATA_CHART_CACHE_TTL_MINUTES:3}
+    chart-cache-max-size: ${MARKET_DATA_CHART_CACHE_MAX_SIZE:5000}
+    intraday1-d-miss-ttl-minutes: ${MARKET_DATA_INTRADAY_1D_MISS_TTL_MINUTES:2}
+    intraday1-d-miss-max-size: ${MARKET_DATA_INTRADAY_1D_MISS_MAX_SIZE:2000}
+    intraday1-d-api-fallback-timeout-ms: ${MARKET_DATA_INTRADAY_1D_API_FALLBACK_TIMEOUT_MS:4000}
     batch:
       # Keep the Upstox encoded instrument_key query comfortably sized.
       chunk-size: ${MARKET_DATA_BATCH_CHUNK_SIZE:150}
