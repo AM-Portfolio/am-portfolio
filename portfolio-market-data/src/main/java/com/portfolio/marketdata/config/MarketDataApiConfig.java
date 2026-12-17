@@ -97,6 +97,21 @@ public class MarketDataApiConfig {
      */
     private int priorCloseMissTtlMinutes = 15;
 
+    /** In-process Caffeine TTL (minutes) for historical chart responses. */
+    private int chartCacheTtlMinutes = 3;
+
+    /** Maximum entries in the in-process historical chart Caffeine cache. */
+    private long chartCacheMaxSize = 5000;
+
+    /** In-process Caffeine TTL (minutes) for 1D intraday API miss/timeout cooldowns. */
+    private int intraday1DMissTtlMinutes = 2;
+
+    /** Maximum entries in the 1D intraday miss cooldown cache. */
+    private long intraday1DMissMaxSize = 2000;
+
+    /** Timeout budget (ms) for 1D external historical-charts fallback so Mongo hits are never discarded. */
+    private long intraday1DApiFallbackTimeoutMs = 4000L;
+
     /**
      * Batch fetch configuration.
      */

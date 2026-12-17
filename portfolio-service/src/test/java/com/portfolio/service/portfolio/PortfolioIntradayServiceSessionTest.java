@@ -151,4 +151,64 @@ class PortfolioIntradayServiceSessionTest {
                 IntradayDataPoint.builder().timestamp("09:20").totalWealth(101.5).build());
         assertFalse(PortfolioIntradayService.isDegenerateIntradaySeries(moving));
     }
+
+    @Test
+    void getIntraday_marketOpen_matchesTopKpiAndSkipsWhitespaceAndDegenerateRedis() {
+        var snapshotService = org.mockito.Mockito.mock(com.am.common.amcommondata.service.PortfolioSnapshotService.class);
+        var holdingsService = org.mockito.Mockito.mock(PortfolioHoldingsService.class);
+        var marketDataService = org.mockito.Mockito.mock(com.portfolio.marketdata.service.MarketDataService.class);
+        var redisService = org.mockito.Mockito.mock(com.portfolio.redis.service.PortfolioIntradayRedisService.class);
+        var repo = org.mockito.Mockito.mock(com.am.common.amcommondata.repository.portfolio.PortfolioDocumentRepository.class);
+        var clock = org.mockito.Mockito.mock(com.portfolio.redis.session.CashSessionClock.class);
+
+        org.mockito.Mockito.when(clock.isCashOpen()).thenReturn(true);
+        org.mockito.Mockito.when(redisService.getIntradayData(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.isNull()))
+                .thenReturn(java.util.Optional.empty());
+
+        var equity = com.portfolio.model.portfolio.EquityHoldings.builder()
+                .symbol("RELIANCE")
+                .portfolioId("p1")
+                .portfolioName("Zerodha")
+                .quantity(10.0)
+                .currentPrice(100.0)
+                .todayGainLoss(50.0)
+                .build();
+        var mf = com.portfolio.model.portfolio.EquityHoldings.builder()
+                .symbol("MIRAE ASSET MUTUAL FUND")
+                .portfolioId("p1")
+                .portfolioName("Zerodha")
+                .quantity(1.0)
+                .currentValue(500.0)
+                .todayGainLoss(10.0)
+                .build();
+        var holdings = new com.portfolio.model.portfolio.PortfolioHoldings();
+        holdings.setEquityHoldings(List.of(equity, mf));
+        org.mockito.Mockito.when(holdingsService.getPortfolioHoldings("u1", com.portfolio.model.TimeInterval.ONE_DAY, true, "household"))
+                .thenReturn(holdings);
+        org.mockito.Mockito.when(marketDataService.getHistoricalCharts(org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.eq("1D")))
+                .thenReturn(new com.portfolio.marketdata.model.HistoricalChartsResponse());
+        org.mockito.Mockito.when(marketDataService.getCurrentPrices(org.mockito.ArgumentMatchers.anyList()))
+                .thenReturn(Map.of("RELIANCE", 100.0));
+
+        var svc = new PortfolioIntradayService(snapshotService, holdingsService, marketDataService, redisService, repo, clock);
+        List<IntradayDataPoint> points = svc.getIntraday("u1", null, "household");
+
+        assertFalse(points.isEmpty());
+        IntradayDataPoint last = points.get(points.size() - 1);
+        // KPI: liveTotalValue = 1000 + 500 = 1500, todayGainLoss = 60, baseline = 1440
+        assertEquals(1500.0, last.getTotalWealth(), 0.01);
+        assertEquals(60.0, last.getChangeFromOpen(), 0.01);
+        assertEquals((60.0 / 1440.0) * 100.0, last.getChangeFromOpenPct(), 0.001);
+        org.junit.jupiter.api.Assertions.assertNotNull(last.getPortfolios());
+        assertEquals(1500.0, last.getPortfolios().get(0).getValue(), 0.01);
+
+        // Space-containing MF name must not be sent to 1D historical-charts
+        org.mockito.Mockito.verify(marketDataService).getHistoricalCharts(
+                org.mockito.ArgumentMatchers.argThat(syms -> syms.contains("RELIANCE") && !syms.contains("MIRAE ASSET MUTUAL FUND")),
+                org.mockito.ArgumentMatchers.eq("1D"));
+
+        // Degenerate flat series during open market must not poison Redis
+        org.mockito.Mockito.verify(redisService, org.mockito.Mockito.never())
+                .cacheIntradayData(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyBoolean());
+    }
 }
